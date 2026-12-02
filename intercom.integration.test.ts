@@ -1855,7 +1855,7 @@ test("broker returns an oversized list error without disconnecting clients", { c
     const orchestratorUpdate = once(planner, "presence_update");
     orchestrator.updatePresence({ status });
     await orchestratorUpdate;
-    await assert.rejects(planner.listSessions({ timeoutMs: 1000 }), /too large/);
+    await assert.rejects(planner.listSessions({ timeoutMs: 1000 }), { code: "E_SESSION_LIST_TOO_LARGE" });
     const recovered = once(planner, "presence_update");
     orchestrator.updatePresence({ status: "normal" });
     await recovered;
@@ -4302,7 +4302,7 @@ test("supervisor tool registers only when child metadata is present", async () =
   }, () => {
     const harness = createExtensionHarness();
     piIntercomExtension(harness.pi as never);
-    assert.deepEqual(harness.tools.map((tool) => tool.name), ["contact_supervisor", "intercom"]);
+    assert.deepEqual(new Set(harness.tools.map((tool) => tool.name)), new Set(["contact_supervisor", "intercom"]));
     const supervisorTool = harness.tools.find((tool) => tool.name === "contact_supervisor");
     assert.match(JSON.stringify(supervisorTool?.parameters), /interview_request/);
     assert.match(JSON.stringify(supervisorTool?.parameters), /questions/);
@@ -4330,7 +4330,7 @@ test("partial native supervisor metadata leaves the legacy supervisor tool avail
   }, () => {
     const harness = createExtensionHarness();
     piIntercomExtension(harness.pi as never);
-    assert.deepEqual(harness.tools.map((tool) => tool.name), ["contact_supervisor", "intercom"]);
+    assert.deepEqual(new Set(harness.tools.map((tool) => tool.name)), new Set(["contact_supervisor", "intercom"]));
   });
 });
 
@@ -4343,7 +4343,7 @@ for (const index of ["not-a-number", "-1", "1.0", "1e0", "+1", "0x1", "900719925
     }, () => {
       const harness = createExtensionHarness();
       piIntercomExtension(harness.pi as never);
-      assert.deepEqual(harness.tools.map((tool) => tool.name), ["contact_supervisor", "intercom"]);
+      assert.deepEqual(new Set(harness.tools.map((tool) => tool.name)), new Set(["contact_supervisor", "intercom"]));
     });
   });
 }

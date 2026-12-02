@@ -25,6 +25,8 @@ import { assertNoLiveBroker } from "./runtime-claim.ts";
 import { resolveHerdrLocations } from "../herdr-location.ts";
 
 const MESSAGE_TOO_LARGE_REASON = "Message is too large after broker metadata was added";
+const SESSION_LIST_TOO_LARGE_CODE = "E_SESSION_LIST_TOO_LARGE";
+const SESSION_LIST_TOO_LARGE_REASON = "Intercom session list is too large";
 const INTERCOM_DIR = getIntercomDirPath();
 const LISTEN_TARGET = getBrokerListenTarget();
 const PID_PATH = join(INTERCOM_DIR, "broker.pid");
@@ -733,7 +735,7 @@ class IntercomBroker {
               writeMessage(socket, { type: "sessions", requestId, sessions: resolvedSessions });
             } catch (error) {
               if (!(error instanceof IntercomFrameTooLargeError)) throw error;
-              writeMessage(socket, { type: "sessions", requestId, sessions: [], error: "Intercom session list is too large" });
+              writeMessage(socket, { type: "sessions", requestId, sessions: [], error: SESSION_LIST_TOO_LARGE_REASON, code: SESSION_LIST_TOO_LARGE_CODE });
             }
           })
           .catch((error) => socket.destroy(error instanceof Error ? error : new Error(String(error))));

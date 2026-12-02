@@ -20,7 +20,11 @@ import type {
   SessionRegistration,
 } from "../types.ts";
 
-class SessionListError extends Error {}
+class SessionListError extends Error {
+  constructor(message: string, readonly code?: string) {
+    super(message);
+  }
+}
 
 interface SendOptions {
   text: string;
@@ -362,7 +366,7 @@ export class IntercomClient extends EventEmitter {
       }
 
       case "sessions": {
-        const { requestId, sessions, error } = brokerMessage;
+        const { requestId, sessions, error, code } = brokerMessage;
         if (typeof requestId !== "string" || !Array.isArray(sessions) || !sessions.every(isSessionInfo)) {
           throw new Error("Invalid sessions message");
         }
@@ -374,7 +378,7 @@ export class IntercomClient extends EventEmitter {
         }
 
         this.pendingLists.delete(requestId);
-        if (typeof error === "string") pending.reject(new SessionListError(error));
+        if (typeof error === "string") pending.reject(new SessionListError(error, typeof code === "string" ? code : undefined));
         else pending.resolve(sessions);
         break;
       }
