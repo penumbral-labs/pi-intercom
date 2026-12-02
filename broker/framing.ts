@@ -5,6 +5,13 @@ export const MAX_FRAME_BYTES = 1024 * 1024;
 // forever. Eight max-size frames is far more than a reading peer ever falls behind by.
 const MAX_QUEUED_WRITE_BYTES = 8 * MAX_FRAME_BYTES;
 
+export class IntercomFrameTooLargeError extends Error {
+  constructor(payloadLength: number, maxFrameBytes = MAX_FRAME_BYTES) {
+    super(`Intercom frame length ${payloadLength} exceeds maximum ${maxFrameBytes} bytes`);
+    this.name = "IntercomFrameTooLargeError";
+  }
+}
+
 /**
  * Write a length-prefixed message to a socket.
  * Format: 4-byte big-endian length + JSON payload
@@ -17,6 +24,7 @@ export function writeMessage(socket: Socket, msg: unknown): void {
   }
   const json = JSON.stringify(msg);
   const payloadLength = Buffer.byteLength(json, "utf-8");
+  if (payloadLength > MAX_FRAME_BYTES) throw new IntercomFrameTooLargeError(payloadLength);
   // Unpooled: a small pooled frame left queued for a slow peer would pin the whole
   // 8 KiB pool slab it was cut from, long after the other slices were sent.
   const frame = Buffer.allocUnsafeSlow(4 + payloadLength);
@@ -77,7 +85,7 @@ export function createMessageReader(
         payloadLength = header.readUInt32BE(0);
         if (payloadLength > maxFrameBytes) {
           headerBytes = 0;
-          onError(new Error(`Intercom frame length ${payloadLength} exceeds maximum ${maxFrameBytes} bytes`));
+          onError(new IntercomFrameTooLargeError(payloadLength, maxFrameBytes));
           return;
         }
       }

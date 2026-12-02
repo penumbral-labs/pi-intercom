@@ -3,7 +3,21 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { getConfigPath, loadConfig } from "./config.ts";
+import { getAskTimeoutMs, getConfigPath, loadConfig } from "./config.ts";
+
+test("getAskTimeoutMs accepts Node's maximum timer delay and rejects overflow", () => {
+  const previous = process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
+  const max = 2_147_483_647;
+  try {
+    process.env.PI_INTERCOM_ASK_TIMEOUT_MS = String(max);
+    assert.equal(getAskTimeoutMs(), max);
+    process.env.PI_INTERCOM_ASK_TIMEOUT_MS = String(max + 1);
+    assert.throws(getAskTimeoutMs, /PI_INTERCOM_ASK_TIMEOUT_MS/);
+  } finally {
+    if (previous === undefined) delete process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
+    else process.env.PI_INTERCOM_ASK_TIMEOUT_MS = previous;
+  }
+});
 
 async function withAgentDir<T>(agentDir: string, fn: () => T | Promise<T>): Promise<T> {
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;

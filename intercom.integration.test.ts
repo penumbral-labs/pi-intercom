@@ -4633,6 +4633,48 @@ test("broker removes a pending ask record during timeout pruning", { concurrency
   }
 });
 
+test("broker bounds pending asks per session and frees capacity after cancellation", { concurrency: false }, async () => {
+  const { planner, orchestrator, cleanup } = await setupClients();
+  try {
+    for (let i = 0; i < 16; i++) {
+      const received = once(orchestrator, "message") as Promise<[SessionInfo, Message]>;
+      const messageId = `capped-ask-${i}`;
+      assert.equal((await planner.send(orchestrator.sessionId!, { messageId, text: "Question?", expectsReply: true })).delivered, true);
+      assert.equal((await received)[1].id, messageId);
+    }
+    const limited = await planner.send(orchestrator.sessionId!, { text: "One too many?", expectsReply: true });
+    assert.equal(limited.delivered, false);
+    assert.equal(limited.code, "E_ASK_CAPACITY");
+    await planner.cancelMessage("capped-ask-0");
+    assert.equal((await planner.send(orchestrator.sessionId!, { text: "Capacity restored?", expectsReply: true })).delivered, true);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("broker bounds pending asks globally", { concurrency: false }, async () => {
+  const { planner, orchestrator, cleanup } = await setupClients();
+  const askers: IntercomClient[] = [];
+  try {
+    for (let i = 0; i < 32; i++) {
+      const asker = new IntercomClient();
+      askers.push(asker);
+      await asker.connect({ name: `global-asker-${i}`, cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() });
+    }
+    for (let round = 0; round < 16; round++) {
+      for (const asker of askers) {
+        assert.equal((await asker.send(orchestrator.sessionId!, { text: "Global question?", expectsReply: true })).delivered, true);
+      }
+    }
+    const limited = await planner.send(orchestrator.sessionId!, { text: "One too many globally?", expectsReply: true });
+    assert.equal(limited.delivered, false);
+    assert.equal(limited.code, "E_ASK_CAPACITY");
+  } finally {
+    await Promise.all(askers.map((asker) => asker.disconnect()));
+    await cleanup();
+  }
+});
+
 test("broker refuses reverse mutual asks until the original ask is answered", { concurrency: false }, async () => {
   const { planner, orchestrator, cleanup } = await setupClients();
 

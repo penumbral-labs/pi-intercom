@@ -44,6 +44,13 @@ test("getBrokerSocketPath uses named pipe on Windows", () => {
   assert.doesNotMatch(pipePath, /broker\.sock$/);
 });
 
+test("getBrokerSocketPath distinguishes Windows paths with the same sanitized prefix", () => {
+  const nested = getBrokerSocketPath("win32", "C:/a/b");
+  const flat = getBrokerSocketPath("win32", "C:/a-b");
+  assert.notEqual(nested, flat);
+  assert.equal(getBrokerSocketPath("win32", "c:\\a\\b"), nested);
+});
+
 test("getBrokerSocketPath uses broker.sock under PI_CODING_AGENT_DIR on non-Windows", () => {
   const socketPath = getBrokerSocketPath("linux", "/tmp/pi-agent");
   assert.equal(socketPath, join("/tmp/pi-agent", "intercom", "broker.sock"));

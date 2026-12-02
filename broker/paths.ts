@@ -1,6 +1,7 @@
 import { chmodSync, mkdirSync, readFileSync } from "fs";
-import { isAbsolute, join, resolve } from "path";
+import { isAbsolute, join, resolve, win32 } from "path";
 import { homedir } from "os";
+import { createHash } from "crypto";
 
 export const INTERCOM_DIR_MODE = 0o700;
 export const INTERCOM_RUNTIME_FILE_MODE = 0o600;
@@ -67,7 +68,9 @@ export function getBrokerSocketPath(
   agentDir: string = getAgentDirPath(),
 ): string {
   if (platform === "win32") {
-    return `\\\\.\\pipe\\pi-intercom-${sanitizePipeSegment(agentDir)}`;
+    const normalized = win32.resolve(agentDir).toLowerCase();
+    const hash = createHash("sha256").update(normalized).digest("hex").slice(0, 16);
+    return `\\\\.\\pipe\\pi-intercom-${sanitizePipeSegment(normalized).slice(0, 128)}-${hash}`;
   }
 
   return join(getIntercomDirPath(agentDir), "broker.sock");

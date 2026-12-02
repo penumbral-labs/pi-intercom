@@ -31,6 +31,8 @@ const PORT_PATH = getBrokerPortFilePath(INTERCOM_DIR);
 const PENDING_ASKS_DIR = join(INTERCOM_DIR, "pending-asks");
 const BROKER_STATE_ID = randomUUID();
 const MAX_SESSIONS = 128;
+const MAX_PENDING_ASK_EDGES_PER_SESSION = 16;
+const MAX_PENDING_ASK_EDGES = MAX_SESSIONS * 4;
 const MAX_UNREGISTERED_CONNECTIONS = 32;
 const REGISTRATION_TIMEOUT_MS = 1000;
 const RATE_LIMIT_CAPACITY = 240;
@@ -247,6 +249,8 @@ function ensurePendingAskRecordDir(): void {
 class IntercomBroker {
   private sessions = new Map<string, ConnectedSession>();
   private askEdges = new Map<string, AskEdge>();
+  private askEdgesByAsker = new Map<string, number>();
+  private askEdgesByPair = new Map<string, number>();
   private messageReceiptRoutes = new Map<string, MessageReceiptRoute>();
   private disconnectedSessions = new Map<string, DisconnectedSession>();
   private mailboxMessages: MailboxMessage[] = [];
@@ -807,18 +811,16 @@ class IntercomBroker {
             break;
           }
           if (message.expectsReply) {
-            const reverseEdge = Array.from(this.askEdges.entries()).find(([edgeMessageId, edge]) => edgeMessageId !== message.replyTo && edge.from === target.key && edge.to === currentKey);
-            if (reverseEdge) {
+            if (this.hasReverseAskEdge(currentKey, target.key, message.replyTo)) {
               this.writeDeliveryFailure(socket, message.id, "Mutual ask refused: target session is already waiting for a reply from this session. Answer its pending ask with reply; a question can go in that reply.", "E_MUTUAL_ASK");
               break;
             }
-            this.writePendingAskRecord(message, fromSession, target.info, brokerReceivedAt);
-            this.askEdges.set(message.id, {
-              from: currentKey,
-              to: target.key,
-              ...(fromSession.scopeId ? { scopeId: fromSession.scopeId } : {}),
-              createdAt: brokerReceivedAt,
-            });
+            const capacityFailure = this.askCapacityFailure(currentKey);
+            if (capacityFailure) {
+              this.writeDeliveryFailure(socket, message.id, capacityFailure, "E_ASK_CAPACITY");
+              break;
+            }
+            this.addAskEdge(message, fromSession, target, brokerReceivedAt);
           }
           const deliveredMessage: Message = {
             ...message,
@@ -952,8 +954,7 @@ class IntercomBroker {
           this.updateDeliveryRecord(currentKey, clientMessage.messageId, "failed", "Sender cancelled the queued delivery", "E_DELIVERY_CANCELLED");
           const edge = this.askEdges.get(clientMessage.messageId);
           if (edge?.from === currentKey) {
-            this.askEdges.delete(clientMessage.messageId);
-            this.removePendingAskRecord(clientMessage.messageId, sender.scopeId);
+            this.deleteAskEdge(clientMessage.messageId);
           }
           writeMessage(socket, { type: "delivered", messageId: clientMessage.messageId });
           break;
@@ -979,8 +980,7 @@ class IntercomBroker {
         });
         const edge = this.askEdges.get(clientMessage.messageId);
         if (edge?.from === currentKey) {
-          this.askEdges.delete(clientMessage.messageId);
-          this.removePendingAskRecord(clientMessage.messageId, sender.scopeId);
+          this.deleteAskEdge(clientMessage.messageId);
         }
         this.updateDeliveryRecord(currentKey, clientMessage.messageId, "failed", "Sender cancelled the delivery", "E_DELIVERY_CANCELLED");
         writeMessage(socket, { type: "delivered", messageId: clientMessage.messageId });
@@ -997,8 +997,7 @@ class IntercomBroker {
         const session = this.sessions.get(currentKey);
         const edge = this.askEdges.get(clientMessage.messageId);
         if (session?.socket === socket && edge?.from === currentKey) {
-          this.askEdges.delete(clientMessage.messageId);
-          this.removePendingAskRecord(clientMessage.messageId, session.scopeId);
+          this.deleteAskEdge(clientMessage.messageId);
         }
         break;
       }
@@ -1127,8 +1126,7 @@ class IntercomBroker {
       const entry = this.mailboxMessages[index]!;
       if (now - entry.queuedAt > MAILBOX_MESSAGE_RETENTION_MS) {
         if (entry.message.expectsReply) {
-          this.askEdges.delete(entry.message.id);
-          this.removePendingAskRecord(entry.message.id, entry.fromScopeId);
+          this.deleteAskEdge(entry.message.id);
         }
         this.messageReceiptRoutes.delete(entry.message.id);
         this.updateDeliveryRecord(entry.fromKey, entry.message.id, "failed", "Mailbox delivery expired", "E_DELIVERY_EXPIRED");
@@ -1143,8 +1141,7 @@ class IntercomBroker {
       const evicted = this.mailboxMessages.shift();
       if (!evicted) break;
       if (evicted.message.expectsReply) {
-        this.askEdges.delete(evicted.message.id);
-        this.removePendingAskRecord(evicted.message.id, evicted.fromScopeId);
+        this.deleteAskEdge(evicted.message.id);
       }
       this.messageReceiptRoutes.delete(evicted.message.id);
       this.updateDeliveryRecord(evicted.fromKey, evicted.message.id, "failed", "Mailbox capacity evicted the delivery", "E_DELIVERY_EVICTED");
@@ -1171,8 +1168,8 @@ class IntercomBroker {
 
   private releaseReplyEdge(replyTo: string | undefined, scopeId: string | undefined): void {
     if (!replyTo) return;
-    this.askEdges.delete(replyTo);
-    this.removePendingAskRecord(replyTo, scopeId);
+    if (this.askEdges.has(replyTo)) this.deleteAskEdge(replyTo);
+    else this.removePendingAskRecord(replyTo, scopeId);
   }
 
   // A reply whose ask is gone (expired, cancelled, or already answered) still carries
@@ -1391,12 +1388,52 @@ class IntercomBroker {
     }
   }
 
+  private askPairKey(from: string, to: string): string {
+    return JSON.stringify([from, to]);
+  }
+
+  private countAskEdge(counts: Map<string, number>, key: string, change: 1 | -1): void {
+    const count = (counts.get(key) ?? 0) + change;
+    if (count > 0) counts.set(key, count);
+    else counts.delete(key);
+  }
+
+  private addAskEdge(message: Message, from: ConnectedSession, to: ConnectedSession, createdAt: number): void {
+    this.deleteAskEdge(message.id);
+    this.writePendingAskRecord(message, from, to.info, createdAt);
+    this.askEdges.set(message.id, { from: from.key, to: to.key, scopeId: from.scopeId, createdAt });
+    this.countAskEdge(this.askEdgesByAsker, from.key, 1);
+    this.countAskEdge(this.askEdgesByPair, this.askPairKey(from.key, to.key), 1);
+  }
+
+  private deleteAskEdge(messageId: string): void {
+    const edge = this.askEdges.get(messageId);
+    if (!edge) return;
+    this.askEdges.delete(messageId);
+    this.countAskEdge(this.askEdgesByAsker, edge.from, -1);
+    this.countAskEdge(this.askEdgesByPair, this.askPairKey(edge.from, edge.to), -1);
+    this.removePendingAskRecord(messageId, edge.scopeId);
+  }
+
+  private hasReverseAskEdge(from: string, to: string, replyTo?: string): boolean {
+    const count = this.askEdgesByPair.get(this.askPairKey(to, from)) ?? 0;
+    const answered = replyTo ? this.askEdges.get(replyTo) : undefined;
+    return count > (answered?.from === to && answered.to === from ? 1 : 0);
+  }
+
+  private askCapacityFailure(from: string): string | undefined {
+    if (this.askEdges.size >= MAX_PENDING_ASK_EDGES) return "Too many pending intercom asks";
+    if ((this.askEdgesByAsker.get(from) ?? 0) >= MAX_PENDING_ASK_EDGES_PER_SESSION) {
+      return "Too many pending intercom asks from this session";
+    }
+    return undefined;
+  }
+
   private pruneAskEdges(now = Date.now()): void {
     this.prunePendingAskRecords(now);
     for (const [messageId, edge] of this.askEdges) {
       if (now - edge.createdAt > this.askTimeoutMs) {
-        this.askEdges.delete(messageId);
-        this.removePendingAskRecord(messageId, edge.scopeId);
+        this.deleteAskEdge(messageId);
       }
     }
   }
@@ -1404,8 +1441,7 @@ class IntercomBroker {
   private clearAskEdgesForSession(sessionKey: string): void {
     for (const [messageId, edge] of this.askEdges) {
       if (edge.from === sessionKey || edge.to === sessionKey) {
-        this.askEdges.delete(messageId);
-        this.removePendingAskRecord(messageId, edge.scopeId);
+        this.deleteAskEdge(messageId);
       }
     }
   }
@@ -1920,6 +1956,8 @@ class IntercomBroker {
     }
     this.sessions.clear();
     this.askEdges.clear();
+    this.askEdgesByAsker.clear();
+    this.askEdgesByPair.clear();
     this.messageReceiptRoutes.clear();
     this.disconnectedSessions.clear();
     this.mailboxMessages.length = 0;

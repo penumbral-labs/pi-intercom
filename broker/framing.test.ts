@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
 import { once } from "node:events";
-import { createMessageReader, writeMessage } from "./framing.ts";
+import { MAX_FRAME_BYTES, createMessageReader, writeMessage } from "./framing.ts";
 
 function framePayload(payload: Buffer): Buffer {
   const header = Buffer.alloc(4);
@@ -113,6 +113,14 @@ test("writeMessage emits frames accepted by createMessageReader", () => {
   reader(Buffer.concat(chunks));
 
   assert.deepEqual(messages, [{ ok: true }]);
+});
+
+test("writeMessage rejects oversized UTF-8 frames without writing bytes", () => {
+  const chunks: Buffer[] = [];
+  const socket = { write: (chunk: Buffer) => chunks.push(chunk) };
+  const text = "é".repeat(MAX_FRAME_BYTES / 2);
+  assert.throws(() => writeMessage(socket as never, { text }), /exceeds maximum/);
+  assert.deepEqual(chunks, []);
 });
 
 test("writeMessage drops a peer that stopped reading instead of queueing for it without bound", async () => {
