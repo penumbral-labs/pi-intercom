@@ -1,5 +1,5 @@
 import net from "net";
-import { chmodSync, mkdirSync, readdirSync, readFileSync, writeFileSync, unlinkSync } from "fs";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, unlinkSync } from "fs";
 import { join } from "path";
 import { createHash, randomUUID } from "crypto";
 import { encodeFrame, writeFrame, writeMessage, createMessageReader, IntercomFrameTooLargeError, MAX_FRAME_BYTES } from "./framing.ts";
@@ -1567,8 +1567,14 @@ class IntercomBroker {
       expiresAt: createdAt + this.askTimeoutMs,
     };
     const filePath = scopedPendingAskRecordPath(from.scopeId, message.id);
-    writeFileSync(filePath, `${JSON.stringify(record, null, 2)}\n`, { mode: INTERCOM_RUNTIME_FILE_MODE });
-    restrictIntercomRuntimeFile(filePath);
+    const tempPath = join(PENDING_ASKS_DIR, `.tmp.${process.pid}.${randomUUID()}`);
+    try {
+      writeFileSync(tempPath, `${JSON.stringify(record, null, 2)}\n`, { mode: INTERCOM_RUNTIME_FILE_MODE, flag: "wx" });
+      restrictIntercomRuntimeFile(tempPath);
+      renameSync(tempPath, filePath);
+    } finally {
+      rmSync(tempPath, { force: true });
+    }
   }
 
   private removePendingAskRecord(messageId: string, scopeId?: string): void {

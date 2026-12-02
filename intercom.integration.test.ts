@@ -469,8 +469,9 @@ test("opt-in TCP broker requires endpoint state and evicts silent clients", { co
   }
 });
 
-async function setupClients() {
-  const broker = spawn(process.execPath, [...tsxImportArgs, path.join(repoDir, "broker", "broker.ts")], {
+async function setupClients(brokerPreload?: string) {
+  const preloadArgs = brokerPreload ? ["--import", pathToFileURL(brokerPreload).href] : [];
+  const broker = spawn(process.execPath, [...tsxImportArgs, ...preloadArgs, path.join(repoDir, "broker", "broker.ts")], {
     cwd: repoDir,
     env: { ...process.env, HOME: sharedHomeDir, USERPROFILE: sharedHomeDir },
     stdio: ["ignore", "pipe", "pipe"],
@@ -1768,7 +1769,7 @@ test("broker refuses an ask it cannot persist without delivering it or disconnec
   const received: Message[] = [];
   orchestrator.on("message", (_from, message) => received.push(message));
   try {
-    mkdirSync(pendingAskRecordPath(blocked)); // A directory at the record path makes its write fail.
+    mkdirSync(pendingAskRecordPath(blocked)); // A directory cannot be replaced by an ask file.
     const outcome = await planner.send(orchestrator.sessionId!, { messageId: blocked, text: "Must not reach the recipient", expectsReply: true })
       .then((result) => ({ delivered: result.delivered, code: result.code }), () => null);
     await orchestrator.listSessions();
@@ -1785,6 +1786,46 @@ test("broker refuses an ask it cannot persist without delivering it or disconnec
   } finally {
     rmSync(pendingAskRecordPath(blocked), { recursive: true, force: true });
     await cleanup();
+  }
+});
+
+test("broker leaves no pending ask record when persistence fails after writing bytes", { concurrency: false }, async () => {
+  const askId = "post-write-failure";
+  const preload = path.join(sharedHomeDir, "fail-pending-ask-write.mjs");
+  const written = path.join(sharedHomeDir, "failed-ask-write.json");
+  writeFileSync(preload, `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const writeFileSync = fs.writeFileSync;
+    fs.writeFileSync = (file, data, options) => {
+      writeFileSync(file, data, options);
+      if (typeof data === "string" && data.includes(${JSON.stringify(`"askId": "${askId}"`)})) {
+        writeFileSync(${JSON.stringify(written)}, JSON.stringify({ mode: fs.statSync(file).mode & 0o777 }));
+        throw Object.assign(new Error("Injected error after writing ask bytes"), { code: "EIO" });
+      }
+    };
+    syncBuiltinESMExports();
+  `);
+  const { planner, orchestrator, cleanup } = await setupClients(preload);
+  const received: Message[] = [];
+  orchestrator.on("message", (_from, message) => received.push(message));
+  try {
+    const askDir = path.dirname(pendingAskRecordPath(askId));
+    const entriesBefore = readdirSync(askDir).sort();
+    const { delivered, code } = await planner.send(orchestrator.sessionId!, {
+      messageId: askId, text: "This question was never sent", expectsReply: true,
+    });
+    await orchestrator.listSessions();
+    assert.deepEqual({ delivered, code }, { delivered: false, code: "E_ASK_PERSISTENCE" });
+    const { mode } = JSON.parse(readFileSync(written, "utf-8"));
+    if (process.platform !== "win32") assert.equal(mode, 0o600);
+    assert.deepEqual(received, []);
+    assert.deepEqual(readdirSync(askDir).sort(), entriesBefore, "no final or temporary record remains");
+  } finally {
+    await cleanup();
+    rmSync(pendingAskRecordPath(askId), { force: true });
+    rmSync(preload, { force: true });
+    rmSync(written, { force: true });
   }
 });
 
