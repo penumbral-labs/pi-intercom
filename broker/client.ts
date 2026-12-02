@@ -112,14 +112,10 @@ export class IntercomClient extends EventEmitter {
 
   private takePendingDeliveryResult(messageId: string, delivery: DeliveryDetails["delivery"]): PendingDeliveryResult | undefined {
     // v0.19 brokers attach delivery state to send results, but not to cancel acknowledgements or refusals.
-    const pendingCancel = delivery === undefined ? this.pendingCancels.get(messageId) : undefined;
-    if (pendingCancel) {
-      this.pendingCancels.delete(messageId);
-      return pendingCancel;
-    }
-    const pendingSend = this.pendingSends.get(messageId);
-    this.pendingSends.delete(messageId);
-    return pendingSend;
+    const pendingResults = delivery === undefined ? this.pendingCancels : this.pendingSends;
+    const pending = pendingResults.get(messageId);
+    pendingResults.delete(messageId);
+    return pending;
   }
 
   get sessionId(): string | null {
@@ -741,6 +737,12 @@ export class IntercomClient extends EventEmitter {
       socket = this.requireActiveSocket();
     } catch (error) {
       return Promise.reject(toError(error));
+    }
+    if (this.pendingCancels.has(messageId)) {
+      return Promise.resolve({
+        id: messageId, delivered: false, delivery: "failed", retryable: false, outcomeKnown: true,
+        code: "E_CANCEL_PENDING", reason: "Cancellation is already pending for this message",
+      });
     }
 
     return new Promise((resolve, reject) => {

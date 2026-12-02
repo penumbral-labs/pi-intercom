@@ -1209,6 +1209,91 @@ test("IntercomClient settles an in-flight send and cancellation of the same mess
   }
 });
 
+for (const scenario of ["duplicate", "late"] as const) {
+  test(`IntercomClient ignores ${scenario} cancel acknowledgements while a send awaits receipt`, { concurrency: false }, async (t) => {
+    const messageId = `send-with-${scenario}-cancel-ack`;
+    const preload = path.join(sharedHomeDir, `${messageId}.mjs`);
+    const release = path.join(sharedHomeDir, `${messageId}.release`);
+    writeFileSync(preload, `
+      import { existsSync, writeFileSync } from "node:fs";
+      import { Socket } from "node:net";
+      const write = Socket.prototype.write;
+      const held = new WeakMap();
+      Socket.prototype.write = function (chunk, ...args) {
+        if (Buffer.isBuffer(chunk) && chunk.length >= 4 && chunk.readUInt32BE() === chunk.length - 4) {
+          const frame = JSON.parse(chunk.toString("utf8", 4));
+          if (frame.type === "delivered" && frame.delivery === undefined && frame.messageId === ${JSON.stringify(messageId)}) {
+            const frames = held.get(this) ?? [];
+            frames.push(chunk);
+            held.set(this, frames);
+            return true;
+          }
+          if (frame.type === "sessions" && held.has(this) && existsSync(${JSON.stringify(release)})) {
+            const frames = held.get(this);
+            held.delete(this);
+            // The fixed client sends only one cancel. Still deliver two acknowledgements to exercise routing.
+            if (${scenario === "duplicate"} && frames.length === 1) frames.push(frames[0]);
+            for (const reply of frames) write.call(this, reply);
+            writeFileSync(${JSON.stringify(release)}, String(frames.length));
+          }
+        }
+        return write.call(this, chunk, ...args);
+      };
+    `);
+    const { planner, cleanup } = await setupClients(preload);
+    const receiver = new IntercomClient();
+    try {
+      await receiver.connect({
+        name: "cancel-ack-receiver", cwd: repoDir, model: "test", pid: process.pid,
+        startedAt: Date.now(), lastActivity: Date.now(), acknowledgesReceipts: true,
+      });
+      let controls = 0;
+      receiver.on("message_control", () => { controls++; });
+      const received = once(receiver, "message", { signal: AbortSignal.timeout(3000) });
+      let sendSettled = false;
+      const send = planner.send(receiver.sessionId!, { messageId, text: "Await a real receipt" });
+      void send.then(() => { sendSettled = true; }, () => { sendSettled = true; });
+      await received;
+
+      let firstResult: SendResult | undefined;
+      let duplicateResult: SendResult | undefined;
+      if (scenario === "duplicate") {
+        void planner.cancelMessage(messageId).then((result) => { firstResult = result; }, () => undefined);
+        void planner.cancelMessage(messageId).then((result) => { duplicateResult = result; }, () => undefined);
+      } else {
+        // Expire only the cancel timer; the send is already in flight on its real timer.
+        t.mock.timers.enable({ apis: ["setTimeout"] });
+        try {
+          const timedOut = assert.rejects(planner.cancelMessage(messageId));
+          t.mock.timers.tick(10_000);
+          await timedOut;
+        } finally {
+          t.mock.timers.reset();
+        }
+      }
+      writeFileSync(release, "");
+      await planner.listSessions(); // The broker flushes the held acknowledgements before this list result.
+      await receiver.listSessions(); // Receiver-side barrier for the number of cancel frames sent.
+      assert.equal(readFileSync(release, "utf8"), scenario === "duplicate" ? "2" : "1");
+      assert.equal(sendSettled, false, "cancel acknowledgements cannot settle the send");
+      assert.equal(controls, 1);
+      if (scenario === "duplicate") {
+        assert.equal(firstResult?.delivered, true);
+        assert.deepEqual({ delivered: duplicateResult?.delivered, code: duplicateResult?.code }, { delivered: false, code: "E_CANCEL_PENDING" });
+      }
+
+      receiver.sendMessageReceipt({ messageId, status: "expired", timestamp: Date.now() });
+      const { delivered, code } = await send;
+      assert.deepEqual({ delivered, code }, { delivered: false, code: "E_RECEIVER_REFUSED" });
+    } finally {
+      await receiver.disconnect().catch(() => undefined);
+      await cleanup();
+      rmSync(preload, { force: true });
+      rmSync(release, { force: true });
+    }
+  });
+}
+
 test("broker keeps a silent local socket registered until it closes", { concurrency: false }, async () => {
   const { planner, cleanup } = await withEnv("PI_INTERCOM_LIVENESS_SWEEP_MS", "50", setupClients);
   const silent = await connectRawRegistered("silent-heartbeat", "silent-heartbeat", { livenessIntervalMs: 100 });
