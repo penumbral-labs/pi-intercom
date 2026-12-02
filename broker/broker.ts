@@ -836,7 +836,7 @@ class IntercomBroker {
               this.writeDeliveryFailure(socket, message.id, "Mutual ask refused: target session is already waiting for a reply from this session. Answer its pending ask with reply; a question can go in that reply.", "E_MUTUAL_ASK");
               break;
             }
-            const admission = this.admitAsk(currentKey, message.replyTo);
+            const admission = this.admitAsk(currentKey, message.replyTo, target.acknowledgesReceipts);
             if ("failure" in admission) {
               this.writeDeliveryFailure(socket, message.id, admission.failure, "E_ASK_CAPACITY");
               break;
@@ -1481,7 +1481,7 @@ class IntercomBroker {
     return count > (answered?.from === to && answered.to === from ? 1 : 0);
   }
 
-  private admitAsk(from: string, replyTo?: string): { reservedFor?: string } | { failure: string } {
+  private admitAsk(from: string, replyTo: string | undefined, targetAcknowledgesReceipts: boolean): { reservedFor?: string } | { failure: string } {
     const globalFailure = "Too many pending intercom asks";
     if ((this.askEdgesByAsker.get(from) ?? 0) >= MAX_PENDING_ASK_EDGES_PER_SESSION) {
       return { failure: "Too many pending intercom asks from this session" };
@@ -1493,7 +1493,7 @@ class IntercomBroker {
     // An answered ask and its one reserved successor share a slot until receipt proof.
     // This bounds the number of live physical edges to twice the logical cap.
     if (this.askEdges.size - this.reservedAskSuccessors.size < MAX_PENDING_ASK_EDGES) return {};
-    if (answering) return { reservedFor: replyTo };
+    if (answering && targetAcknowledgesReceipts) return { reservedFor: replyTo };
     return { failure: globalFailure };
   }
 

@@ -4987,6 +4987,35 @@ test("broker ignores a cancelled successor's late proof when a replacement reser
   }
 });
 
+test("broker requires a receipt-capable target only for reply-and-ask handoffs at the global cap", { concurrency: false }, async () => {
+  const { asker, responder, askerMessages, responderMessages, predecessor, count, prove, handoff, chain, close } = await setupFullAskHandoff("plain-handoff", false);
+  try {
+    const refused = await handoff("plain-handoff-refused");
+    assert.equal(refused.code, "E_ASK_CAPACITY");
+    assert.equal(existsSync(pendingAskRecordPath(predecessor)), true);
+    assert.equal(count(), 512);
+
+    assert.equal((await responder.send(asker.sessionId!, { text: "Answer without a new ask", replyTo: predecessor })).delivered, true);
+    assert.equal(count(), 511);
+    const plainAsk = "plain-handoff-below-cap";
+    assert.equal((await responder.send(asker.sessionId!, { messageId: plainAsk, text: "Question for a plain client", expectsReply: true })).delivered, true);
+    await waitForReplyMessage(askerMessages, plainAsk);
+    assert.equal(askerMessages.some((message) => message.id === "plain-handoff-refused"), false);
+    assert.equal(count(), 512);
+
+    const successor = "plain-handoff-receipt-capable";
+    const sent = chain(successor, plainAsk);
+    void sent.catch(() => undefined);
+    await waitForReplyMessage(responderMessages, successor);
+    assert.equal(count(), 513);
+    prove(responder, successor);
+    assert.equal((await sent).delivered, true);
+    assert.equal(count(), 512);
+  } finally {
+    await close();
+  }
+});
+
 test("broker restart retains prior ask files without counting them against live capacity", { concurrency: false }, async () => {
   const before = await setupClients();
   const priorAskerId = before.planner.sessionId!;
