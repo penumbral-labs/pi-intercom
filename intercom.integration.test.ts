@@ -3032,9 +3032,22 @@ test("recipient headings restore from persisted details without a live name look
   assert.match(renderToText(tool.renderCall!({ ...args, to: "unknown-session-id" }, renderTheme, renderContext())), /unknown-session-id/);
 });
 
-test("Pi's tool row shows the recipient label without duplicating the result row", async () => {
-  const { ToolExecutionComponent, initTheme } = await import("@earendil-works/pi-coding-agent");
-  initTheme("dark", false);
+test("Pi's tool row shows the recipient label without duplicating the result row", async (t) => {
+  const { ToolExecutionComponent, Theme } = await import("@earendil-works/pi-coding-agent");
+  const sdkDist = path.dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent")));
+  const { setThemeInstance } = await import(pathToFileURL(path.join(sdkDist, "modes/interactive/theme/theme.js")).href);
+  // The CLI registers the built-in theme's color resolver; this test runs without the CLI.
+  for (const name of ["@earendil-works/pi-coding-agent:theme", "@mariozechner/pi-coding-agent:theme"]) {
+    const key = Symbol.for(name);
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, key, previous);
+      else Reflect.deleteProperty(globalThis, key);
+    });
+  }
+  const fg = { toolTitle: 32, toolOutput: 33, text: 33, muted: 34, dim: 35, thinkingXhigh: 36, accent: 37, warning: 38, success: 39, error: 40 };
+  const bg = { toolPendingBg: 0, toolErrorBg: 1, toolSuccessBg: 2, selectedBg: 0 };
+  setThemeInstance(new Theme(fg as never, bg as never, "256color"));
   const { default: piIntercomExtension } = await import("./index.ts");
   const harness = createExtensionHarness();
   piIntercomExtension(harness.pi as never);
