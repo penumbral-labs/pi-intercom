@@ -4168,11 +4168,24 @@ test("supervisor tool registers only when child metadata is present", async () =
     runId: "78f659a3",
     agent: "worker",
     index: "0",
+    orchestratorSessionId: "supervisor-id",
     supervisorChannelDir: path.join(sharedHomeDir, "native-supervisor-channel"),
   }, () => {
     const harness = createExtensionHarness();
     piIntercomExtension(harness.pi as never);
     assert.deepEqual(harness.tools.map((tool) => tool.name), ["intercom"]);
+  });
+});
+
+test("partial native supervisor metadata leaves the legacy supervisor tool available", async () => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  await withChildOrchestratorEnv({
+    orchestratorTarget: "orchestrator", runId: "legacy-run", agent: "worker", index: "0",
+    supervisorChannelDir: path.join(sharedHomeDir, "native-supervisor-channel"),
+  }, () => {
+    const harness = createExtensionHarness();
+    piIntercomExtension(harness.pi as never);
+    assert.deepEqual(harness.tools.map((tool) => tool.name), ["contact_supervisor", "intercom"]);
   });
 });
 
@@ -4843,6 +4856,35 @@ test("child supervisor tool clears reply waiter when cancelled", { concurrency: 
     await cleanup();
   }
 });
+
+for (const abandonment of ["cancelled", "timed-out"] as const) {
+  test(`late replies to a ${abandonment} intercom ask are acknowledged without injection`, { concurrency: false }, async () => {
+    const { default: piIntercomExtension } = await import("./index.ts");
+    const { planner, cleanup } = await setupClients();
+    const harness = createExtensionHarness(`stale-${abandonment}`);
+    try {
+      await withEnv("PI_INTERCOM_ASK_TIMEOUT_MS", "200", async () => {
+        piIntercomExtension(harness.pi as never);
+        await harness.emitLifecycle("session_start");
+        const tool = harness.tools.find(({ name }) => name === "intercom")!;
+        const ask = once(planner, "message") as Promise<[SessionInfo, Message]>;
+        const controller = new AbortController();
+        const result = tool.execute("stale-ask", { action: "ask", to: "planner", message: "Need a decision?" }, controller.signal, undefined, harness.ctx);
+        const [asker, message] = await ask;
+        if (abandonment === "cancelled") controller.abort();
+        assert.equal((await result).details?.error, true);
+        for (let i = 0; i < 2; i++) {
+          assert.equal((await planner.send(asker.id, { text: `Obsolete reply ${i}`, replyTo: message.id })).delivered, true);
+        }
+        assert.deepEqual(harness.sentMessages, []);
+        assert.deepEqual(harness.userMessages, []);
+      });
+    } finally {
+      await harness.emitLifecycle("session_shutdown");
+      await cleanup();
+    }
+  });
+}
 
 test("full ask/reply round-trip works with reply target resolved from current turn context", { concurrency: false }, async () => {
   const { planner, orchestrator, cleanup } = await setupClients();

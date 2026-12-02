@@ -2247,6 +2247,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     clearNamePollTimer();
     rejectReplyWaiter(new Error("Session replaced"));
     replyTracker.reset();
+    staleAsks.clear();
     if (previousClient) {
       client = null;
       void previousClient.disconnect().catch(() => undefined);
@@ -2414,6 +2415,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     restoreIntercomSessionId();
     rejectReplyWaiter(new Error("Session shutting down"));
     replyTracker.reset();
+    staleAsks.clear();
     agentRunning = false;
     expireHeldInboundMessages("session shut down before injection");
     activeTools.clear();
@@ -2545,7 +2547,11 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
   });
 
   const childOrchestratorMetadata = readChildOrchestratorMetadata();
-  const nativeSupervisorChannelAvailable = Boolean(process.env[SUBAGENT_SUPERVISOR_CHANNEL_DIR_ENV]?.trim());
+  // Native Subagents children normally use launch runtime config and don't have the legacy route.
+  // For launchers that export both, a channel directory alone doesn't establish native ownership.
+  const nativeSupervisorChannelAvailable = Boolean(process.env[SUBAGENT_SUPERVISOR_CHANNEL_DIR_ENV]?.trim()
+    && process.env[SUBAGENT_ORCHESTRATOR_SESSION_ID_ENV]?.trim()
+    && childOrchestratorMetadata && Number.isSafeInteger(Number(childOrchestratorMetadata.index)));
   if (childOrchestratorMetadata && !nativeSupervisorChannelAvailable) {
     pi.registerTool(defineTool({
       name: "contact_supervisor",
