@@ -512,8 +512,10 @@ async function setupClients(brokerPreload?: string) {
       },
     };
   } catch (error) {
-    broker.kill("SIGTERM");
-    await once(broker, "exit").catch(() => undefined);
+    if (broker.exitCode === null && broker.signalCode === null) {
+      broker.kill("SIGTERM");
+      await once(broker, "exit").catch(() => undefined);
+    }
     throw error;
   }
 }
@@ -900,8 +902,10 @@ test("broker scopes discovery, routing, mailbox, and presence", { concurrency: f
     await waitForReplyMessage(recovered, "alpha-scoped-mailbox");
   } finally {
     await Promise.all(clients.map((client) => client.disconnect().catch(() => undefined)));
-    if (broker.exitCode === null && broker.signalCode === null) broker.kill("SIGTERM");
-    await once(broker, "exit").catch(() => undefined);
+    if (broker.exitCode === null && broker.signalCode === null) {
+      broker.kill("SIGTERM");
+      await once(broker, "exit").catch(() => undefined);
+    }
   }
 });
 

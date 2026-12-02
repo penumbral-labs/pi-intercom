@@ -11,6 +11,7 @@ All notable changes to the `pi-intercom` extension will be documented in this fi
 - Cap open asks at 16 per sender and 512 globally, reject duplicate pending ask IDs, and allow one reply-and-ask handoff per slot at the global cap only when the target supports receipts. Only the successor's own receipt proof makes it eligible for another handoff, even if its predecessor was cancelled or expired. During handoffs the broker can temporarily hold up to twice the live global cap (1,024 records). Pending-ask files left on disk after a restart are bounded by TTL, not by the ask cap.
 - Save an ask's reply route before delivering the question. If saving fails, refuse the ask without sending it or disconnecting either peer.
 - A reply's receipt releases only the ask that reply answered, even if another sender has since reused the ask ID.
+- Integration tests report broker startup failures instead of hanging when the broker exits before it is ready.
 - When a receiver confirms it dropped an ask before taking delivery, report cancellation or supersession immediately instead of an unknown, retryable timeout.
 - Refuse duplicate in-flight cancellations and keep late cancel responses from being mistaken for send results.
 - On a pre-0.19 fork broker without `exact-send-v1`, send results still settle and the client refuses message cancellation locally with `E_CANCEL_UNSUPPORTED`.
