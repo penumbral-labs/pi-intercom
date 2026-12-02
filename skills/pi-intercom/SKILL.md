@@ -1,512 +1,118 @@
 ---
 name: pi-intercom
 description: |
-  Streamline session-to-session coordination with pi-intercom. Send messages,
-  delegate tasks, and coordinate work across multiple pi sessions on the same
-  machine. Use for planner-worker workflows, cross-session context sharing,
-  and real-time collaboration between sessions.
+  Coordinate active, Aaron-owned Pi workspaces on the same machine. Use to find
+  a peer session, share context it needs, ask for a blocking decision, reply to
+  an inbound ask, or handle a contact_supervisor escalation. Use subagents for
+  disposable implementation, review, research, and verification.
 ---
 
-# Pi Intercom Skill
+# Pi Intercom
 
-Use this skill when you need to coordinate work across multiple pi sessions
-running on the same machine. Pi-intercom enables direct 1:1 messaging between
-sessions for delegation, context sharing, and collaborative workflows.
+Use intercom to coordinate related work between active workspaces Aaron runs.
+Share findings you already have, align work that each workspace already owns,
+or ask for a decision the other workspace owns. Route disposable implementation,
+review, research, and verification to subagents, never through intercom. An idle
+session is not an available delegate, and opening a terminal is not a substitute
+for using a subagent.
 
-When you are supervising `pi-subagents`, delegated child agents can escalate to
-you via `contact_supervisor` if `pi-subagents` supplied child bridge metadata.
-This skill covers how to handle those orchestrator-side escalations.
+## Find the right peer
 
-## When to Use
+Run `intercom({ action: "list" })` to see your session and other connected local
+sessions, with names, short IDs, working directories, models, and live status
+(`idle`, `thinking`, or `tool:<name>`). Confirm that the target is the workspace
+involved in the work, not just a session with a convenient status. Use meaningful
+names (`/name`) and prefer a stable session ID when names are ambiguous. For
+`send` and `ask`, a unique ID prefix also works unless it matches a session
+name. `status` checks connectivity and, when connected, shows your full session
+ID and the active session count.
 
-- **Task delegation**: Split work between a planner session and worker sessions
-- **Context handoffs**: Send findings from a research session to an execution session
-- **Clarification loops**: Worker asks questions, planner answers, work continues
-- **Multi-session workflows**: Coordinate between specialized sessions (frontend/backend, research/implementation)
+## Send, ask, and reply
 
-## Core Patterns
+- **`send`** shares information without waiting for an answer. Give `to` and
+  `message`. The result reports broker delivery or failure, not whether the peer
+  read it, acted on it, or completed work. Waiting for the broker acknowledgement
+  can itself time out. If `confirmSend` is enabled, sends from an interactive UI
+  prompt for confirmation unless they include `replyTo`.
+- **`ask`** takes `to` and `message` and waits for a matching reply in the same
+  turn, without a confirmation prompt. Use it only when blocked on the answer.
+  The ask fails if no reply arrives by the timeout (10 minutes by default;
+  `PI_INTERCOM_ASK_TIMEOUT_MS` overrides it in milliseconds). Only one outgoing
+  reply wait is allowed per session. Don't ask yourself or start an opposing
+  ask while a peer is waiting for your answer; the broker can refuse mutually
+  blocking asks.
+- **Attachments:** `send` and `ask` accept an `attachments` array. Each item has
+  `type` (`file`, `snippet`, or `context`), `name`, `content` (the text itself,
+  not a path to read), and optional `language`. Attachment text appears in the
+  recipient's message.
 
-### Pattern 1: Planner-Worker Delegation
-
-The most common pattern. One session holds the big picture, others do hands-on work.
-
-**Setup** (in each session):
-```
-/name planner    # Terminal 1
-/name worker     # Terminal 2
-```
-
-**Planner delegates a task** (fire-and-forget):
 ```typescript
 intercom({
   action: "send",
-  to: "worker",
-  message: "Task-3: Add retry logic to API client. Key files: src/api/client.ts. Ask if anything's unclear."
+  to: "api-schema",
+  message: "FYI: the dashboard preview already renders a missing region as ‘Unknown’."
 })
 ```
 
-**Worker asks for clarification** (blocks until answer):
 ```typescript
+// Dashboard workspace, blocked on the contract owned by the schema workspace:
 intercom({
   action: "ask",
-  to: "planner",
-  message: "Should I use exponential backoff or fixed intervals?"
+  to: "api-schema",
+  message: "Will region stay nullable in preview? That determines whether we can drop the dashboard fallback."
 })
-// → Returns the planner's reply as the result
+// Schema workspace, in the turn triggered by the ask:
+intercom({ action: "reply", message: "Keep the fallback; region stays nullable until the backfill is complete." })
 ```
 
-**Worker reports completion**:
-```typescript
-intercom({
-  action: "ask",
-  to: "planner",
-  message: "Task-3 complete. Added exponential backoff (100ms → 1600ms, max 5 retries). Ready for task-4?"
-})
-```
-
-### Pattern 2: Quick Status Check
-
-Before sending, verify who's connected:
-
-```typescript
-intercom({ action: "list" })
-// → Shows all connected sessions with names, cwd, models, and live status (`idle`, `thinking`, `tool:<name>`)
-```
-
-### Pattern 3: Reply Naturally
-
-When responding to an inbound ask, prefer `reply` instead of reconstructing raw IDs:
-
-```typescript
-// In the turn triggered by the ask:
-intercom({
-  action: "reply",
-  message: "Use exponential backoff starting at 100ms."
-})
-
-// If replying later and there might be more than one pending ask:
-intercom({ action: "pending" })
-intercom({ action: "reply", to: "planner", message: "Use exponential backoff starting at 100ms." })
-```
-
-`reply` still preserves exact threading under the hood by sending the response with the original `replyTo` value.
-
-### Pattern 4: Broadcast to Multiple Workers
-
-Send to multiple sessions in parallel:
-
-```typescript
-const workers = ["worker-1", "worker-2", "worker-3"];
-const task = "Check for null pointer exceptions in your assigned files";
-
-// Fire-and-forget to all workers
-workers.forEach(w => 
-  intercom({ action: "send", to: w, message: task })
-);
-```
-
-### Pattern 5: Send with Attachments
-
-Share code snippets, files, or context:
-
-```typescript
-intercom({
-  action: "send",
-  to: "worker",
-  message: "Here's the fix for the auth issue:",
-  attachments: [{
-    type: "snippet",
-    name: "auth.ts",
-    language: "typescript",
-    content: `function validateUser(user: User | null) {
-  if (!user) throw new Error("User required");
-  return user.email?.includes("@");
-}`
-  }]
-})
-```
-
-### Pattern 6: Handle Subagent Escalations (Orchestrator Side)
-
-When `pi-subagents` spawns a delegated child and supplies child bridge metadata,
-that child can reach you through `contact_supervisor`. You receive a formatted
-message that includes run metadata:
-
-```
-**From subagent-worker-78f659a3-1**
-
-Subagent needs a supervisor decision.
-Run: 78f659a3
-Agent: worker
-Child index: 0
-
-Which API should I use?
-```
-
-**Reply using `reply`:**
-
-```typescript
-// The reply hint in the incoming message will show the exact call:
-intercom({ action: "reply", message: "Use the stable v2 API." })
-```
-
-This works because `reply` resolves the correct sender and message ID automatically.
-
-**Three types of escalations to expect:**
-
-| Type | What it means | How to respond |
-|------|---------------|----------------|
-| `need_decision` | Subagent is blocked and waiting for your answer. Has a 10-minute timeout. | Reply promptly with a clear decision. If you need more context, ask follow-up questions via `reply`. |
-| `interview_request` | Subagent needs multiple structured answers in one blocking exchange. Has a 10-minute timeout. | Reply with plain JSON or a fenced `json` block using the provided `{ "responses": [...] }` shape. |
-| `progress_update` | Subagent is sharing meaningful progress or a plan-changing discovery. Not blocking. | Read and acknowledge. No reply required unless you want to redirect. |
-
-**When a subagent asks:**
-
-```typescript
-// In the turn triggered by the incoming ask:
-intercom({ action: "reply", message: "Use exponential backoff, max 3 retries." })
-```
-
-**When a subagent sends an interview request:**
-
-Read the rendered questions in the incoming message and reply with the exact ids in JSON. `info` questions are context-only and do not need response entries:
-
-```typescript
-intercom({
-  action: "reply",
-  message: "```json\n{\n  \"responses\": [\n    { \"id\": \"api\", \"value\": \"Stable API\" },\n    { \"id\": \"constraints\", \"value\": \"Keep the public error shape unchanged.\" }\n  ]\n}\n```"
-})
-```
-
-**If you receive multiple pending asks from different subagents:**
-
-```typescript
-intercom({ action: "pending" })
-// → Shows all unresolved inbound asks with sender, elapsed time, and preview
-
-intercom({ action: "reply", to: "subagent-worker-78f659a3-1", message: "Use the v2 API." })
-```
-
-**Important:** Only sessions where `pi-subagents` supplied child bridge metadata
-get the `contact_supervisor` tool. Normal sessions use the regular `intercom`
-tool. If you see the formatted supervisor decision/progress update message, treat
-it as a `contact_supervisor` escalation.
-
-## Key Differences
-
-| Action | Behavior | Use When |
-|--------|----------|----------|
-| `send` | Fire-and-forget | You don't need a response |
-| `ask` | Blocks until reply (10 min timeout) | You need an answer to continue |
-| `reply` | Responds to the active or pending inbound ask | You were asked something and need to answer naturally |
-| `pending` | Lists unresolved inbound asks | You need to see who is waiting before replying |
-| `list` | Returns all sessions with live status | You need to discover targets or choose an idle peer |
-| `status` | Returns your connection state | Troubleshooting |
-
-## Optional: Visible Peer Sessions via cmux or tmux
-
-If no suitable intercom-connected peer session already exists and the task benefits from a long-lived visible conversation, you may spawn a new `pi` session.
-
-Prefer `cmux new-split right` over new surfaces or workspaces so both sessions are visible side by side.
-
-If `cmux` is unavailable, `tmux` is an optional fallback when it is installed and relevant. Use it with a private socket so the session is isolated and observable.
-
-Use spawned peer sessions only for:
-- same-codebase worker/planner splits
-- reference-codebase scouting
-- long-lived visible conversations where the user benefits from watching both sides
-
-Do not use this for unrelated repos, trivial questions, or work you can finish cleanly in the current session.
-
-### Preferred: cmux Worker or Scout Session
-
-Same codebase:
-
-```bash
-cmux new-split right
-sleep 0.5
-cmux send --surface right 'cd /path/to/current/repo && pi\n'
-```
-
-Reference codebase:
-
-```bash
-cmux new-split right
-sleep 0.5
-cmux send --surface right 'cd /path/to/reference/repo && pi\n'
-```
-
-### Optional Fallback: tmux Worker or Scout Session
-
-Same codebase:
-
-```bash
-SOCKET_DIR=${TMPDIR:-/tmp}/pi-tmux-sockets
-mkdir -p "$SOCKET_DIR"
-SOCKET="$SOCKET_DIR/pi.sock"
-SESSION=pi-worker
-tmux -S "$SOCKET" new -d -s "$SESSION" -c "/path/to/current/repo" 'pi'
-```
-
-Reference codebase:
-
-```bash
-SOCKET_DIR=${TMPDIR:-/tmp}/pi-tmux-sockets
-mkdir -p "$SOCKET_DIR"
-SOCKET="$SOCKET_DIR/pi.sock"
-SESSION=pi-reference-auth
-tmux -S "$SOCKET" new -d -s "$SESSION" -c "/path/to/reference/repo" 'pi'
-```
-
-When you use `tmux`, tell the user how to watch it:
-
-```bash
-tmux -S "$SOCKET" attach -t "$SESSION"
-```
-
-After launch, name the new session clearly so it is easy to target:
-
-```text
-/name worker
-/name reference-auth
-```
-
-Then coordinate from the current session:
-
-```typescript
-intercom({
-  action: "send",
-  to: "worker",
-  message: "Take task X. Ask if blocked."
-})
-
-intercom({
-  action: "ask",
-  to: "reference-auth",
-  message: "How does this repo structure token refresh retries?"
-})
-```
-
-### Spawn Decision Rule
-
-Spawn a visible peer session only when all of these are true:
-- no existing intercom-connected session already fits the need
-- the work benefits from a long-lived visible peer session
-- the peer session is either in the same codebase or in an intentional reference codebase
-- `cmux` is available, or `tmux` is available as an intentional fallback
-
-If neither `cmux` nor `tmux` is available, skip this path and use normal `intercom` workflows.
-
-## Important Constraints
-
-### `ask` Limitations
-
-- **10-minute timeout**: If no reply comes within 10 minutes, the ask fails
-- **One at a time**: Cannot have multiple pending asks from the same session
-- **Cannot self-target**: A session cannot ask itself
-
-```typescript
-// Check if already waiting before asking
-const result = await intercom({ action: "ask", to: "planner", message: "..." });
-if (result.isError && result.content[0].text.includes("Already waiting")) {
-  // Use send instead, or wait for current ask to complete
-}
-```
-
-### `send` Behavior
-
-- **No timeout**: Message is delivered or fails immediately
-- **Confirmation dialogs**: If `confirmSend: true` in config, interactive sessions show a confirmation dialog
-- **Replies skip confirmation**: Messages with `replyTo` never show confirmation dialogs
-
-## Best Practices
-
-### Use `ask` for blocking workflows
-
-When the worker needs information to proceed:
-
-```typescript
-// GOOD: Worker blocks until planner responds
-const reply = await intercom({
-  action: "ask",
-  to: "planner",
-  message: "API rate limit is 100/min. Should I implement client-side throttling or batching?"
-});
-// Continue with the answer...
-```
-
-### Use `send` for notifications
-
-When you just want to inform:
-
-```typescript
-// GOOD: Fire-and-forget notification
-intercom({
-  action: "send",
-  to: "reviewer",
-  message: "PR #123 is ready for review. Key changes in auth.ts."
-});
-// Continue immediately, don't wait
-```
-
-### Include reply hints in messages
-
-Make it easy for recipients to respond:
-
-```typescript
-// GOOD: Recipient sees exact command to reply
-intercom({
-  action: "send",
-  to: "worker",
-  message: `Found the issue in auth.ts:142. Use getUserById() instead of getUser().
-
-Reply with: intercom({ action: "reply", message: "..." })`
-});
-```
-
-### Name sessions meaningfully
-
-Use `/name` so others can target you easily:
-
-```
-/name api-worker
-/name frontend-dev
-/name planner
-```
-
-## Error Handling
-
-### Common Errors and Solutions
-
-**"Already waiting for a reply"**
-```typescript
-// You can only have one pending ask at a time
-// Option 1: Use send instead
-intercom({ action: "send", to: "planner", message: "..." });
-
-// Option 2: Wait for current ask to complete first
-```
-
-**"Cannot message the current session"**
-```typescript
-// You cannot target yourself
-// This usually means you confused session names - double-check the target
-```
-
-**"Session not found"**
-```typescript
-const result = await intercom({ action: "send", to: "worker", message: "..." });
-if (!result.delivered) {
-  console.log("Failed:", result.reason);
-  // → "Session not found" - check the name and list available sessions
-  await intercom({ action: "list" });
-}
-```
-
-**Ask timeout (after 10 minutes)**
-```typescript
-// The ask will reject with a timeout error
-// Design your workflow so answers come within 10 minutes
-// For longer tasks, use send + follow-up ask pattern
-```
-
-## Troubleshooting
-
-### Session not appearing in list
-
-1. Check intercom is enabled: `intercom({ action: "status" })`
-2. Verify the target session has loaded pi-intercom
-3. Ensure both sessions are on the same machine (intercom is same-machine only)
-
-### Message not delivered
-
-```typescript
-const result = await intercom({ action: "send", to: "worker", message: "..." });
-if (!result.delivered) {
-  console.log("Failed:", result.reason);
-  // → "Session not found" or delivery failure reason
-}
-```
-
-### Connection lost
-
-Sessions automatically reconnect if the broker restarts. If persistently disconnected:
-
-```typescript
-intercom({ action: "status" })
-// Check if broker is running and restart if needed
-```
-
-## Common Workflows
-
-### Research → Implementation Handoff
-
-```typescript
-// Research session finds relevant code
-intercom({
-  action: "send",
-  to: "impl-session",
-  message: "Found the bug. The issue is in validateUser() - it doesn't check for null.",
-  attachments: [{
-    type: "snippet",
-    name: "validate.ts",
-    language: "typescript",
-    content: `// Line 45-52 - missing null check
-function validateUser(user: User) {
-  return user.email?.includes("@"); // crashes if user is null
-}`
-  }]
-});
-```
-
-### Pair Debugging
-
-```typescript
-// Session A encounters error
-intercom({
-  action: "ask",
-  to: "session-b",
-  message: "Getting 'Cannot read property of undefined' at line 78. Can you check if data.users is populated before this call?"
-});
-
-// Session B investigates and replies
-intercom({
-  action: "reply",
-  message: "data.users is null. The fetch failed silently. Add error handling in loadUsers()."
-});
-```
-
-### Progress Reporting
-
-```typescript
-// Worker sends periodic updates
-intercom({ action: "send", to: "planner", message: "Task-1 complete (15min). Starting Task-2." });
-// ... work ...
-intercom({ action: "send", to: "planner", message: "Task-2 complete (30min). Task-3 blocked - need API key." });
-// ... get unblocked ...
-intercom({ action: "send", to: "planner", message: "Task-3 complete. All done." });
-```
-
-### Long-Running Task with Checkpoints
-
-```typescript
-// For tasks that might exceed 10 minutes, use send + periodic asks
-
-// 1. Initial send with full context
-intercom({
-  action: "send",
-  to: "worker",
-  message: "Implement user authentication. This will take 30+ minutes. I'll check in at milestones."
-});
-
-// 2. Worker sends progress via send (no timeout)
-intercom({ action: "send", to: "planner", message: "Milestone 1: Login form complete (10min)" });
-
-// 3. Worker asks for specific decision when needed
-const decision = await intercom({
-  action: "ask",
-  to: "planner",
-  message: "Should we use JWT or session cookies? Need decision to continue."
-});
-// Continue with decision...
-```
+**Reply targeting:** `reply` takes `message` and threads it to the original
+message. An explicit `replyTo` must be the exact ID of a pending ask; if you
+also pass `to`, it must match that sender. Without `replyTo`, `reply` uses the
+current intercom-triggered turn first, then the sole unresolved inbound ask.
+When replying later with several asks pending, use `intercom({ action: "pending" })`
+to see sender, message ID, elapsed time, and preview. Pass `to` (prefer a full
+session ID) if it uniquely identifies the sender's ask, or use the exact
+`replyTo` to select the ask directly. A successful reply consumes the ask. Give
+a clear answer; if you need a new blocking decision, start a separate `ask`
+after answering.
+
+**Delivery:** Incoming messages render inline and are recorded in Pi session
+history. By default, an idle recipient can start a turn on receipt. Busy
+interactive sessions queue messages until idle, without interrupting work.
+Busy non-interactive sessions do not queue them; a top-level message can get a
+busy notice instead (a threaded automatic answer for an `ask`). `inboundTrigger`
+controls whether broker messages can start a turn (`always`, `replies`, or
+`never`); `replyHint` adds a reply call to inbound asks by default.
+
+## Subagent supervisor escalation
+
+`contact_supervisor` is for a child to contact its own supervisor, not for
+assigning work to peer sessions. With complete native Subagents supervisor
+metadata, Subagents owns the tool. Otherwise, Intercom registers its bridge
+fallback only when child bridge metadata is present. Follow the reply hint for
+the transport in use; native escalation does not require intercom.
+
+| Reason | When to use |
+| --- | --- |
+| `need_decision` | Blocked, uncertain, or need approval or a scope decision. Wait for the answer. |
+| `interview_request` | Need multiple structured answers in one blocking exchange. Pass an `interview` with questions. |
+| `progress_update` | Share meaningful progress or a discovery that changes the plan. Does not block. |
+
+The Intercom bridge uses the configured ask timeout and shares the one outgoing
+reply wait. Its messages identify the run, agent, and child index. As supervisor,
+check that identity and use the hinted `intercom` `reply` for blocking requests;
+if answering later, use `pending` and the targeting rules above. A
+`progress_update` does not need a reply. Return routine completion through
+Subagents, not `contact_supervisor`.
+
+For a bridge interview, reply with plain JSON or a fenced `json` block in the
+provided shape: `{ "responses": [{ "id": "schema", "value": "Stable" }] }`.
+Use exact question IDs and allowed option labels (one string for `single`, an
+array of labels for `multi`); use strings for `text` and `image`. Omit `info`
+questions. A valid parsed answer is returned in `details.structuredReply`.
+
+## References
+
+- [Visible peer sessions](references/visible-peer-sessions.md): terminal setup for an intentional, long-lived workspace Aaron can watch.
+- [Peer workflows](references/peer-workflows.md): share a finding, compare existing observations, or align an owned milestone.
+- [Troubleshooting](references/troubleshooting.md): missing sessions, delivery problems, waits, and reconnects.
