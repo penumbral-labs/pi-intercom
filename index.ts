@@ -37,7 +37,7 @@ import { formatContextUsage } from "./format-context.ts";
 import { currentHerdrHost, openProjectPane, resolveTargetInCwd, waitForProjectSession, type ProjectPaneLaunch } from "./project-agent.ts";
 import { relaySenderName } from "./cross-machine-envelope.ts";
 import { runCommand, sendCrossMachine } from "./cross-machine-transport.ts";
-import { listMachineAgents, listSavedMachines, parseCrossMachineTarget } from "./cross-machine-discovery.ts";
+import { listMachineAgents, listSavedMachines, parseCrossMachineTarget, RelayTargetError } from "./cross-machine-discovery.ts";
 import { formatHandoverMessage, generateHandoverBody, readGitState } from "./handover.ts";
 import { isIdleWakePending, releaseIdleWake, reserveIdleWake } from "./idle-wake.ts";
 import { AttachmentNotRegularError, attachmentFreshnessTag, pinFileAttachments } from "./attachment-freshness.ts";
@@ -2121,7 +2121,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         } catch (remoteError) {
           return {
             content: [{ type: "text", text: `Explicit cross-machine message to "${to}" was not delivered: ${getErrorMessage(remoteError)}` }],
-            details: { error: true, crossMachine: false },
+            details: { error: true, crossMachine: false, ...(remoteError instanceof RelayTargetError ? { code: remoteError.code } : {}) },
           };
         }
       }

@@ -19,7 +19,13 @@ function hashFile(file: string): string | typeof NOT_REGULAR | undefined {
   try {
     if (!statSync(file).isFile()) return NOT_REGULAR;
     // Also guard against replacement with a FIFO between stat and open.
-    const fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    let fd: number;
+    try {
+      fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    } catch {
+      // Some non-regular replacements (such as Unix sockets) cannot be opened.
+      return statSync(file).isFile() ? undefined : NOT_REGULAR;
+    }
     try {
       const stats = fstatSync(fd);
       if (!stats.isFile()) return NOT_REGULAR;

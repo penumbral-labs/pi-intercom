@@ -249,7 +249,7 @@ test("full session UUID selects the exact remote agent", async () => {
   assert.equal(match.agent.sessionId, fakeSessionId);
 });
 
-test("timeout and command failures clearly identify the selected machine as unreachable", async () => {
+test("SSH failure identifies the selected host and category (I2H-reviewer-8)", async () => {
   for (const failure of [
     { code: 124, stdout: "", stderr: "", timedOut: true },
     { code: 255, stdout: "", stderr: "connection refused" },
@@ -260,7 +260,7 @@ test("timeout and command failures clearly identify the selected machine as unre
     };
     await assert.rejects(
       discoverRemoteAgent("reviewer@workstation", { run, herdrBin: "herdr", remoteCommand: "pi-intercom", discoveryTimeoutMs: 123 }),
-      /Could not list intercom sessions on "workstation.example" over SSH: (timed out|connection refused)/,
+      { cause: { host: "workstation.example", exitCode: failure.code, timedOut: failure.timedOut === true } },
     );
   }
 });

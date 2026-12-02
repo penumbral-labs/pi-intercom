@@ -7602,6 +7602,41 @@ test("attachment pinning and freshness return without waiting on a FIFO", { skip
   });
 });
 
+test("pinning refuses a socket that appeared between stat and open (I2H-reviewer-6)", { skip: process.platform === "win32" }, (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "pi-intercom-attachment-socket-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const result = execFileSync(process.execPath, [...tsxImportArgs, "--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    import { createServer } from "node:net";
+    import { once } from "node:events";
+    const file = process.argv[1];
+    fs.writeFileSync(file, "regular before open");
+    const socket = createServer();
+    const originalOpen = fs.openSync;
+    let replaced = false;
+    fs.openSync = (filename, ...options) => {
+      if (filename === file && !replaced) {
+        replaced = true;
+        fs.unlinkSync(file);
+        socket.listen(file);
+        assert.ok(fs.statSync(file).isSocket());
+      }
+      return originalOpen(filename, ...options);
+    };
+    syncBuiltinESMExports();
+    const { pinFileAttachments } = await import(${JSON.stringify(new URL("./attachment-freshness.ts", import.meta.url).href)});
+    try { pinFileAttachments([{ type: "file", name: file, content: "" }]); }
+    catch (error) { console.log(error.code); }
+    assert.ok(replaced);
+    await once(socket, "listening");
+    socket.close();
+    await once(socket, "close");
+  `, path.join(dir, "file")], { timeout: 3000, encoding: "utf8" });
+  assert.equal(result.trim(), "E_ATTACHMENT_NOT_REGULAR");
+});
+
 test("the send tool refuses a non-regular file attachment", { concurrency: false }, async (t) => {
   const { planner, cleanup } = await setupClients();
   const { default: piIntercomExtension } = await import("./index.ts");
@@ -8904,6 +8939,37 @@ test("confirmSend still gates an inferred reply; cancellation preserves the pend
       await cleanup();
     }
   });
+});
+
+test("the intercom send tool preserves remote roster ambiguity without relaying (I2H-reviewer-7)", { concurrency: false, skip: process.platform === "win32" }, async () => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const harness = createExtensionHarness("relay-ambiguity-worker");
+  const temp = mkdtempSync(path.join(tmpdir(), "pi-intercom-relay-ambiguity-"));
+  const commands = path.join(temp, "ssh-commands");
+  const herdr = path.join(temp, "herdr");
+  const ssh = path.join(temp, "ssh");
+  const roster = JSON.stringify({ ok: true, sessions: [{ name: "reviewer", id: "first" }, { name: "Reviewer", id: "second" }] });
+  let cleanup: (() => Promise<void>) | undefined;
+  try {
+    writeFileSync(herdr, "#!/bin/sh\nprintf '%s\\n' '[]'\n", { mode: 0o755 });
+    writeFileSync(ssh, `#!/bin/sh\nprintf '%s\\n' "$6" >> ${JSON.stringify(commands)}\ncase "$6" in\n  *' list --json') printf '%s\\n' '${roster}' ;;\n  *' relay '*) printf '%s\\n' '{"ok":true}' ;;\n  *) exit 1 ;;\nesac\n`, { mode: 0o755 });
+    cleanup = (await setupClients()).cleanup;
+    await withEnv("HERDR_BIN_PATH", herdr, () => withEnv("PATH", `${temp}${path.delimiter}${process.env.PATH ?? ""}`, async () => {
+      piIntercomExtension(harness.pi as never);
+      await harness.emitLifecycle("session_start");
+      const tool = harness.tools.find(({ name }) => name === "intercom")!;
+      const sent = await tool.execute("relay-ambiguous-tool-send", {
+        action: "send", to: "reviewer@workstation", message: "Must not reach either peer",
+      }, new AbortController().signal, undefined, harness.ctx);
+      assert.deepEqual({ details: sent.details, calls: readFileSync(commands, "utf8").trim().split("\n"), sent: harness.entries.filter(({ type }) => type === "intercom_sent") }, {
+        details: { error: true, crossMachine: false, code: "E_RELAY_TARGET_AMBIGUOUS" }, calls: ["pi-intercom list --json"], sent: [],
+      });
+    }));
+  } finally {
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup?.();
+    rmSync(temp, { recursive: true, force: true });
+  }
 });
 
 test("confirmSend decline blocks explicit cross-machine transport after fail-closed validation", { concurrency: false }, async () => {

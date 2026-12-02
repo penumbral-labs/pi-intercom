@@ -146,6 +146,7 @@ async function listSshAgents(host: string, deps: DiscoveryDeps & { remoteCommand
   throw new Error(
     `Could not list intercom sessions on "${host}" over SSH: ${detail.replace(/\.$/, "")}. Check that \`ssh ${host}\` connects without a password or host-key prompt`
       + ` and that \`${deps.remoteCommand} list\` runs there (set crossMachine.remoteCommand to an absolute path if SSH's PATH lacks it).`,
+    { cause: { host, exitCode: result.code, timedOut: result.timedOut === true } },
   );
 }
 
