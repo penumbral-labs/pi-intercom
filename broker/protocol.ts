@@ -182,9 +182,10 @@ export function isMessage(value: unknown): value is Message {
 }
 
 /** Canonical authored-message identity used by the broker's replay guard. */
-export function messageDeliveryFingerprint(message: Message, targetId: string): string {
+export function messageDeliveryFingerprint(message: Message, targetId: string, exactId: boolean): string {
   return JSON.stringify({
     targetId,
+    exactId,
     text: message.content.text,
     attachments: message.content.attachments?.map(({ type, name, content, language, sha256 }) => ({ type, name, content, language, sha256 })),
     replyTo: message.replyTo,

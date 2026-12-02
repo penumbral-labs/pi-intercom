@@ -683,6 +683,13 @@ export class IntercomClient extends EventEmitter {
     }
     
     const messageId = options.messageId ?? randomUUID();
+    const exactId = options.exactId === true;
+    if (exactId && !this.supportsFeature(EXACT_ID_SEND_FEATURE)) {
+      return {
+        id: messageId, delivered: false, delivery: "failed", retryable: false, outcomeKnown: true,
+        code: "E_EXACT_ID_UNSUPPORTED", reason: "The connected broker cannot route this message by exact session ID",
+      };
+    }
     const message: Message = {
       id: messageId,
       timestamp: Date.now(),
@@ -700,7 +707,6 @@ export class IntercomClient extends EventEmitter {
       },
     };
 
-    const exactId = options.exactId && this.supportsFeature(EXACT_ID_SEND_FEATURE);
     const sendOnce = (targetId?: string, targetEpoch?: string): Promise<SendResult> => new Promise((resolve, reject) => {
       const wrappedResolve = (result: SendResult) => {
         clearTimeout(timeout);
@@ -727,14 +733,8 @@ export class IntercomClient extends EventEmitter {
       }
     });
 
-    const sendWithoutPin = () => options.exactId && !exactId
-      ? Promise.resolve<SendResult>({
-          id: messageId, delivered: false, delivery: "failed", retryable: false, outcomeKnown: true,
-          code: "E_EXACT_ID_UNSUPPORTED", reason: "The connected broker cannot route this message by exact session ID",
-        })
-      : sendOnce();
     if (!this.supportsFeature(EXACT_SEND_FEATURE) || (options.replyTo && !options.exactId)) {
-      return sendWithoutPin();
+      return sendOnce();
     }
 
     const resolveTarget = async (): Promise<{ id: string; epoch: string } | null> => {
@@ -749,11 +749,11 @@ export class IntercomClient extends EventEmitter {
     };
 
     const target = await resolveTarget();
-    if (!target) return sendWithoutPin();
+    if (!target) return sendOnce();
     const result = await sendOnce(target.id, target.epoch);
     if (result.code !== "E_TARGET_REBOUND") return result;
     const reboundTarget = await resolveTarget();
-    return reboundTarget ? sendOnce(reboundTarget.id, reboundTarget.epoch) : exactId ? sendWithoutPin() : result;
+    return reboundTarget ? sendOnce(reboundTarget.id, reboundTarget.epoch) : exactId ? sendOnce() : result;
   }
 
   cancelMessage(messageId: string): Promise<SendResult> {

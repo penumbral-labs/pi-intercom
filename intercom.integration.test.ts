@@ -628,8 +628,8 @@ function waitForOutboxResults(results: IntercomOutboxResultV1[], count: number, 
   });
 }
 
-async function waitForCondition(condition: () => boolean, description: string): Promise<void> {
-  const deadline = Date.now() + 3000;
+async function waitForCondition(condition: () => boolean, description: string, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
   while (!condition() && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
@@ -1324,6 +1324,7 @@ async function withFeaturelessBroker(
   beforeHealthReply?: () => void,
   onAsk?: (askId: string, deliver: (from: SessionInfo, message: Message) => void) => void,
   onAskTargetMiss?: (to: string, askId: string) => void,
+  features?: string[],
 ): Promise<void> {
   const net = await import("node:net");
   const { getBrokerSocketPath, getIntercomDirPath } = await import("./broker/paths.ts");
@@ -1331,6 +1332,7 @@ async function withFeaturelessBroker(
   const peer: SessionInfo = {
     id: "legacy-peer", name: "legacy-peer", cwd: repoDir, model: "test-model",
     pid: process.pid, startedAt: Date.now(), lastActivity: Date.now(),
+    ...(features?.includes("exact-send-v1") ? { endpointEpoch: "listed-epoch" } : {}),
   };
   const frameTypes: string[] = [];
   const sockets = new Set<import("node:net").Socket>();
@@ -1347,7 +1349,7 @@ async function withFeaturelessBroker(
           writeMessage(socket, { type: "health_ok", requestId: request.requestId, protocol: "pi-intercom", version: 1 });
           break;
         case "register":
-          writeMessage(socket, { type: "registered", sessionId: request.sessionId ?? "legacy-client" });
+          writeMessage(socket, { type: "registered", sessionId: request.sessionId ?? "legacy-client", ...(features ? { features } : {}) });
           break;
         case "list":
           writeMessage(socket, { type: "sessions", requestId: request.requestId, sessions: [peer] });
@@ -1363,7 +1365,7 @@ async function withFeaturelessBroker(
             });
             break;
           }
-          writeMessage(socket, { type: "delivered", messageId });
+          writeMessage(socket, { type: "delivered", messageId, ...(features?.includes("exact-send-v1") ? { delivery: "socket_delivered" as const } : {}) });
           if (expectsReply) {
             const deliver = (from: SessionInfo, message: Message) => writeMessage(socket, { type: "message", from, message });
             if (onAsk) onAsk(messageId, deliver);
@@ -2013,6 +2015,189 @@ test("broker reserves an evicted mailbox id while its receiver can still send re
     assert.equal((await planner.send(targetId, mail)).code, "E_DELIVERY_EVICTED");
   } finally {
     await Promise.all([target.disconnect(), offline.disconnect()]);
+    await cleanup();
+  }
+});
+
+test("mailbox flush and offline handoff use the cwd from registration when a symlink moves (I2H-reviewer-1)", { concurrency: false, skip: process.platform === "win32" }, async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-mailbox-cwd-"));
+  const projectA = path.join(root, "a");
+  const projectB = path.join(root, "b");
+  const link = path.join(root, "project");
+  const original = new IntercomClient();
+  const inA = new IntercomClient();
+  const inB = new IntercomClient();
+  let cleanup: (() => Promise<void>) | undefined;
+  const originalId = "mailbox-cwd-original";
+  const registration = { name: "mailbox-cwd-name", model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() };
+  const receivedInA: string[] = [];
+  const receivedInB: string[] = [];
+  inA.on("message", (_from, message: Message) => receivedInA.push(message.id));
+  inB.on("message", (_from, message: Message) => receivedInB.push(message.id));
+  try {
+    mkdirSync(projectA);
+    mkdirSync(projectB);
+    symlinkSync(projectA, link, "dir");
+    const clients = await setupClients();
+    cleanup = clients.cleanup;
+    const { planner } = clients;
+    await original.connect({ ...registration, cwd: link }, originalId);
+    await original.disconnect();
+    await waitForNoSessionId(planner, originalId);
+    const flush = await planner.send(originalId, { text: "Queued before the link moved" });
+    assert.equal(flush.delivery, "queued");
+
+    rmSync(link);
+    symlinkSync(projectB, link, "dir");
+    await inB.connect({ ...registration, cwd: projectB }, "mailbox-cwd-b");
+    const handoff = await planner.send(originalId, { text: "Sent with the wrong namesake live" });
+    await inB.listSessions();
+    await inA.connect({ ...registration, cwd: projectA }, "mailbox-cwd-a");
+    await inA.listSessions();
+    const liveHandoff = await planner.send(originalId, { text: "Sent with the right namesake live" });
+    await Promise.all([inA.listSessions(), inB.listSessions()]);
+    assert.deepEqual({ handoff: handoff.delivery, liveHandoff: liveHandoff.delivery, receivedInA, receivedInB }, {
+      handoff: "queued", liveHandoff: "socket_delivered", receivedInA: [flush.id, handoff.id, liveHandoff.id], receivedInB: [],
+    });
+  } finally {
+    await Promise.all([original.disconnect(), inA.disconnect(), inB.disconnect()]);
+    await cleanup?.();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Keep both sends and their roster lookups below the per-socket frame burst limit.
+async function sendDeliveryPressure(count: number, targetId: string, prefix: string): Promise<SendResult[]> {
+  const batchSize = 90;
+  const senders = Array.from({ length: Math.ceil(count / batchSize) }, () => new IntercomClient());
+  try {
+    for (const [i, sender] of senders.entries()) {
+      const id = `${prefix}-sender-${i}`;
+      await connectClientWithScope(sender, undefined, id, id);
+    }
+    return (await Promise.all(senders.map((sender, i) => Promise.all(
+      Array.from({ length: Math.min(batchSize, count - i * batchSize) }, (_, j) => {
+        const id = `${prefix}-${i * batchSize + j}`;
+        return sender.send(targetId, { messageId: id, text: id });
+      }),
+    )))).flat();
+  } finally {
+    await Promise.all(senders.map((sender) => sender.disconnect()));
+  }
+}
+
+for (const scenario of ["sender disconnect", "replay cache pressure"] as const) {
+  test(`an evicted mailbox delivery keeps its receipt reservation after ${scenario} (I2H-reviewer-4)`, { concurrency: false }, async () => {
+    const { planner, orchestrator, cleanup } = await withEnv("PI_INTERCOM_RECEIPT_TIMEOUT_MS", "750", setupClients);
+    const target = new IntercomClient();
+    const filler = new IntercomClient();
+    const registration = { cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() };
+    const targetId = "evicted-reservation-target";
+    const fillerId = "evicted-reservation-filler";
+    const senderId = planner.sessionId!;
+    const connectTarget = () => target.connect({ ...registration, name: targetId, acknowledgesReceipts: true }, targetId);
+    const mail = { messageId: "evicted-reservation-mail", text: "Original" };
+    const received: Message[] = [];
+    const originalReceipts: string[] = [];
+    const otherReceipts: string[] = [];
+    const unsubscribeOriginal = planner.onMessageReceipt((_from, receipt) => { if (receipt.messageId === mail.messageId) originalReceipts.push(receipt.status); });
+    const unsubscribeOther = orchestrator.onMessageReceipt((_from, receipt) => { if (receipt.messageId === mail.messageId) otherReceipts.push(receipt.status); });
+    target.on("message", (_from, message: Message) => received.push(message));
+    try {
+      await connectTarget();
+      await filler.connect({ ...registration, name: fillerId }, fillerId);
+      await Promise.all([target.disconnect(), filler.disconnect()]);
+      await Promise.all([waitForNoSessionId(planner, targetId), waitForNoSessionId(planner, fillerId)]);
+      assert.equal((await planner.send(targetId, mail)).delivery, "queued");
+      await connectTarget();
+      await waitForReplyMessage(received, mail.messageId);
+      const fill = await sendDeliveryPressure(256, fillerId, "mailbox-reservation-filler");
+      assert.ok(fill.every((result) => result.delivery === "queued"));
+      assert.equal((await planner.send(targetId, mail)).code, "E_DELIVERY_EVICTED");
+
+      let conflictingSender = planner;
+      if (scenario === "sender disconnect") {
+        await planner.disconnect();
+        await waitForNoSessionId(orchestrator, senderId);
+        conflictingSender = orchestrator;
+      } else {
+        const pressure = await sendDeliveryPressure(4096, orchestrator.sessionId!, "replay-reservation-filler");
+        assert.ok(pressure.every((result) => result.delivery === "socket_delivered"));
+      }
+
+      const conflict = conflictingSender.send(targetId, { ...mail, text: "Conflict" });
+      // On the broken broker the late receipt can make the conflicting delivery succeed.
+      await waitForCondition(() => received.length > 1, "conflicting write", 100).catch(() => undefined);
+      if (scenario === "sender disconnect") {
+        await connectClientWithScope(planner, undefined, senderId, "planner");
+      }
+      target.sendMessageReceipt({ messageId: mail.messageId, status: "receiver_received", timestamp: Date.now() });
+      const result = await conflict;
+      await target.listSessions();
+      await Promise.all([planner.listSessions(), orchestrator.listSessions()]);
+      assert.deepEqual({ code: result.code, received: received.map(({ content }) => content.text), originalReceipts, otherReceipts }, {
+        code: "E_MESSAGE_ID_REUSE", received: [mail.text], originalReceipts: ["receiver_received"], otherReceipts: [],
+      });
+    } finally {
+      unsubscribeOriginal();
+      unsubscribeOther();
+      await Promise.all([target.disconnect(), filler.disconnect()]);
+      await cleanup();
+    }
+  });
+}
+
+test("broker bounds unproved receipts, then admits new sends and flushes deferred mail (I2H-reviewer-4)", { concurrency: false }, async () => {
+  const { planner, cleanup } = await withEnv("PI_INTERCOM_RECEIPT_TIMEOUT_MS", "4000", setupClients);
+  const target = new IntercomClient();
+  const mailbox = new IntercomClient();
+  const registration = { cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now(), acknowledgesReceipts: true };
+  const targetId = "receipt-capacity-target";
+  const mailboxId = "receipt-capacity-mailbox";
+  const received: Message[] = [];
+  const flushed: Message[] = [];
+  const mailId = "receipt-capacity-mail";
+  const refusedId = "receipt-capacity-refused";
+  const admittedId = "receipt-capacity-admitted";
+  const prove = (receiver: IntercomClient, messageId: string) => receiver.sendMessageReceipt({ messageId, status: "receiver_received", timestamp: Date.now() });
+  target.on("message", (_from, message: Message) => received.push(message));
+  mailbox.on("message", (_from, message: Message) => flushed.push(message));
+  try {
+    await target.connect({ ...registration, name: targetId }, targetId);
+    await mailbox.connect({ ...registration, name: mailboxId }, mailboxId);
+    await mailbox.disconnect();
+    await waitForNoSessionId(planner, mailboxId);
+    assert.equal((await planner.send(mailboxId, { messageId: mailId, text: "Deferred" })).delivery, "queued");
+    await sendDeliveryPressure(4096, targetId, "receipt-capacity-filler");
+    await target.listSessions();
+    assert.equal(received.length, 4096);
+
+    await mailbox.connect({ ...registration, name: mailboxId }, mailboxId);
+    await mailbox.listSessions();
+    const beforeRelease = flushed.map(({ id }) => id);
+    const refused = planner.send(targetId, { messageId: refusedId, text: "Do not write" });
+    void refused.catch(() => undefined);
+    await waitForCondition(() => received.some(({ id }) => id === refusedId), "over-capacity write", 100).catch(() => undefined);
+    if (received.some(({ id }) => id === refusedId)) prove(target, refusedId);
+    const refusal = await refused;
+    await target.listSessions();
+    assert.deepEqual({ code: refusal.code, known: refusal.outcomeKnown, received: received.slice(4096).map(({ id }) => id), beforeRelease }, {
+      code: "E_RECEIPT_CAPACITY", known: true, received: [], beforeRelease: [],
+    });
+
+    // The first release is consumed by the already-queued mail; proving it frees a slot for a new send.
+    prove(target, received[0]!.id);
+    await waitForReplyMessage(flushed, mailId);
+    assert.deepEqual(flushed.map(({ id }) => id), [mailId]);
+    prove(mailbox, mailId);
+    await mailbox.listSessions();
+    const admitted = planner.send(targetId, { messageId: admittedId, text: "One slot available" });
+    void admitted.catch(() => undefined);
+    await waitForReplyMessage(received, admittedId);
+    prove(target, admittedId);
+    assert.equal((await admitted).delivery, "socket_delivered");
+  } finally {
+    await Promise.all([target.disconnect(), mailbox.disconnect()]);
     await cleanup();
   }
 });
@@ -5900,6 +6085,59 @@ test("exact-id mail skips immediate handoff to a live same-name, same-cwd succes
     });
   } finally {
     await successor.disconnect();
+    await cleanup();
+  }
+});
+
+for (const features of [undefined, ["exact-send-v1"]]) {
+  test(`exact-ID sends refuse a ${features ? "pin-only" : "featureless"} broker without writing (I2H-reviewer-2)`, { concurrency: false }, async () => {
+    await withFeaturelessBroker(async (peer, frames) => {
+      const client = new IntercomClient();
+      try {
+        await connectClientWithScope(client, undefined, "legacy-exact-sender", "legacy-exact-sender");
+        const beforeExact = frames.length;
+        const exact = await client.send(peer.id, { text: "Exact", exactId: true });
+        const duringExact = frames.slice(beforeExact);
+        const ordinary = await client.send(peer.id, { text: "Ordinary" });
+        assert.deepEqual({ exact: exact.code, duringExact, ordinary: ordinary.delivery, sends: frames.filter((type) => type === "send").length }, {
+          exact: "E_EXACT_ID_UNSUPPORTED", duringExact: [], ordinary: "socket_delivered", sends: 1,
+        });
+      } finally {
+        await client.disconnect();
+      }
+    }, undefined, undefined, undefined, features);
+  });
+}
+
+test("replaying queued mail cannot switch between exact and ordinary routing (I2H-reviewer-3)", { concurrency: false }, async () => {
+  const { planner, cleanup } = await setupClients();
+  const original = new IntercomClient();
+  const namesake = new IntercomClient();
+  const originalId = "mode-original";
+  const name = "mode-name";
+  const receivedByNamesake: string[] = [];
+  const receivedByOriginal: string[] = [];
+  namesake.on("message", (_from, message: Message) => receivedByNamesake.push(message.id));
+  original.on("message", (_from, message: Message) => receivedByOriginal.push(message.id));
+  try {
+    await connectClientWithScope(original, undefined, originalId, name);
+    await original.disconnect();
+    await waitForNoSessionId(planner, originalId);
+    const ordinary = { messageId: "mode-ordinary", text: "Ordinary mail" };
+    const exact = { messageId: "mode-exact", text: "Exact mail" };
+    assert.equal((await planner.send(originalId, ordinary)).delivery, "queued");
+    assert.equal((await planner.send(originalId, { ...exact, exactId: true })).delivery, "queued");
+    const ordinaryRetry = await planner.send(originalId, { ...ordinary, exactId: true });
+    const exactRetry = await planner.send(originalId, exact);
+    await connectClientWithScope(namesake, undefined, "mode-namesake", name);
+    await namesake.listSessions();
+    await connectClientWithScope(original, undefined, originalId, "mode-renamed");
+    await original.listSessions();
+    assert.deepEqual({ ordinaryRetry: ordinaryRetry.code, exactRetry: exactRetry.code, receivedByNamesake, receivedByOriginal }, {
+      ordinaryRetry: "E_MESSAGE_ID_REUSE", exactRetry: "E_MESSAGE_ID_REUSE", receivedByNamesake: [ordinary.messageId], receivedByOriginal: [exact.messageId],
+    });
+  } finally {
+    await Promise.all([original.disconnect(), namesake.disconnect()]);
     await cleanup();
   }
 });
