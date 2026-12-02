@@ -2202,14 +2202,15 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       body,
     });
   }
-  function deliverLocalSubagentRelayMessage(sender: "subagent-control" | "subagent-result", status: string, messageText: string): void {
-    const liveContext = getLiveContext();
+  function deliverLocalSubagentRelayMessage(sender: "subagent-control" | "subagent-result", status: string, messageText: string, generation: number): boolean {
+    const liveContext = getLiveContext(runtimeContext, generation);
+    if (!liveContext) return false;
     const now = Date.now();
     sendIncomingMessage({
       from: {
         id: sender,
         name: sender,
-        cwd: liveContext?.cwd ?? "",
+        cwd: liveContext.cwd,
         model: sender,
         pid: process.pid,
         startedAt: now,
@@ -2222,7 +2223,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         content: { text: messageText },
       },
       bodyText: messageText,
-    }, "trigger", runtimeGeneration, true);
+    }, "trigger", generation, true);
+    return true;
   }
   function recordSubagentDeliveryError(entryType: string, to: string, message: string, error: unknown): void {
     pi.appendEntry(entryType, {
@@ -2306,20 +2308,25 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     if (!parsed) return;
 
     const relayGeneration = runtimeGeneration;
+    const relayStillLive = () => config.enabled && Boolean(getLiveContext(runtimeContext, relayGeneration));
+    const inactiveError = () => new Error("Intercom runtime is not active");
+    const acknowledge = (delivered: boolean, error?: unknown) => {
+      if (options.acknowledge) emitResultDelivery(parsed.requestId, delivered, error);
+    };
+    if (!relayStillLive()) {
+      acknowledge(false, inactiveError());
+      return;
+    }
     void (async () => {
-      const relayStillLive = () => !runtimeStarted || Boolean(getLiveContext(runtimeContext, relayGeneration));
-      if (!relayStillLive()) {
-        return;
-      }
       const deliverLocally = async () => {
         const route = parsed.route;
         const run = route ? liveSubagentRuns.get(foregroundSubagentTargetPrefix(route)) : undefined;
         if (route && run?.runId === route.runId && run.agent === route.agent && getLiveContext()?.isIdle() === false) {
           await requestSubagentDetach(route, relayGeneration);
         }
-        if (!relayStillLive()) return;
-        deliverLocalSubagentRelayMessage(options.sender, options.status, parsed.message);
-        if (options.acknowledge) emitResultDelivery(parsed.requestId, true);
+        const delivered = relayStillLive()
+          && deliverLocalSubagentRelayMessage(options.sender, options.status, parsed.message, relayGeneration);
+        acknowledge(delivered, delivered ? undefined : inactiveError());
       };
       if (currentSessionTargetMatches(parsed.to)) {
         await deliverLocally();
@@ -2330,15 +2337,19 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       let target: string;
       try {
         activeClient = await ensureConnected("background");
+        if (!relayStillLive()) {
+          acknowledge(false, inactiveError());
+          return;
+        }
         target = (await resolveSessionTarget(activeClient, parsed.to))?.id ?? parsed.to;
       } catch (error) {
-        if (!relayStillLive()) return;
-        recordSubagentDeliveryError(options.errorEntryType, parsed.to, parsed.message, error);
-        if (options.acknowledge) emitResultDelivery(parsed.requestId, false, error);
+        if (relayStillLive()) recordSubagentDeliveryError(options.errorEntryType, parsed.to, parsed.message, error);
+        acknowledge(false, error);
         return;
       }
 
       if (!relayStillLive()) {
+        acknowledge(false, inactiveError());
         return;
       }
       if (currentSessionTargetMatches(parsed.to, target, activeClient)) {
@@ -2347,19 +2358,19 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       }
 
       try {
-        const { result } = await sendWithNamePrefixFallback(activeClient, { rawTo: parsed.to, firstTarget: target, display: parsed.to }, (attemptTo) => activeClient.send(attemptTo, { text: parsed.message }));
-        if (!relayStillLive()) return;
-        if (!result.delivered) {
-          const error = new Error(result.reason ?? "Session may not exist or has disconnected.");
-          recordSubagentDeliveryError(options.errorEntryType, parsed.to, parsed.message, error);
-          if (options.acknowledge) emitResultDelivery(parsed.requestId, false, error);
+        const { result } = await sendWithNamePrefixFallback(activeClient, { rawTo: parsed.to, firstTarget: target, display: parsed.to }, (attemptTo) => {
+          if (!relayStillLive()) throw inactiveError();
+          return activeClient.send(attemptTo, { text: parsed.message });
+        });
+        if (!relayStillLive()) {
+          acknowledge(false, inactiveError());
           return;
         }
-        if (options.acknowledge) emitResultDelivery(parsed.requestId, true);
+        if (!result.delivered) throw new Error(result.reason ?? "Session may not exist or has disconnected.");
+        acknowledge(true);
       } catch (error) {
-        if (!relayStillLive()) return;
-        recordSubagentDeliveryError(options.errorEntryType, parsed.to, parsed.message, error);
-        if (options.acknowledge) emitResultDelivery(parsed.requestId, false, error);
+        if (relayStillLive()) recordSubagentDeliveryError(options.errorEntryType, parsed.to, parsed.message, error);
+        acknowledge(false, error);
       }
     })();
   }
@@ -2377,14 +2388,14 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     registerLocalExtension(registration as IntercomExtensionRegistration);
   });
   pi.events.emit(INTERCOM_EXTENSION_REGISTRY_READY_EVENT, { version: 1 });
-  const unsubscribeSubagentControlIntercom = pi.events.on(SUBAGENT_CONTROL_INTERCOM_EVENT, (payload) => {
+  pi.events.on(SUBAGENT_CONTROL_INTERCOM_EVENT, (payload) => {
     relaySubagentIntercomPayload(payload, {
       sender: "subagent-control",
       status: "needs_attention",
       errorEntryType: "intercom_control_error",
     });
   });
-  const unsubscribeSubagentResultIntercom = pi.events.on(SUBAGENT_RESULT_INTERCOM_EVENT, (payload) => {
+  pi.events.on(SUBAGENT_RESULT_INTERCOM_EVENT, (payload) => {
     relaySubagentIntercomPayload(payload, {
       sender: "subagent-result",
       status: "result",
@@ -2402,8 +2413,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
   
   pi.on("session_shutdown", async () => {
     unsubscribeExtensionRegister();
-    unsubscribeSubagentControlIntercom();
-    unsubscribeSubagentResultIntercom();
     unsubscribeOutboxRequest();
     shuttingDown = true;
     disposed = true;

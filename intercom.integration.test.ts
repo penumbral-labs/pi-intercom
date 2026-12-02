@@ -5732,82 +5732,70 @@ test("intercom reply queues mail for a disconnected named sender", { concurrency
   }
 });
 
-test("subagent control intercom events reach the current orchestrator session", async () => {
-  const { default: piIntercomExtension } = await import("./index.ts");
-  const events = new EventEmitter();
-  const sentMessages: Array<{ message: { customType?: string; content?: string }; options?: { triggerTurn?: boolean } }> = [];
-  const pi = {
-    getSessionName: () => "orchestrator",
-    events: {
-      on: (channel: string, handler: (payload: unknown) => void) => {
-        events.on(channel, handler);
-        return () => events.off(channel, handler);
-      },
-      emit: (channel: string, payload: unknown) => events.emit(channel, payload),
-    },
-    on: () => undefined,
-    registerMessageRenderer: () => undefined,
-    registerTool: () => undefined,
-    registerCommand: () => undefined,
-    registerShortcut: () => undefined,
-    sendMessage: (message: { customType?: string; content?: string }, options?: { triggerTurn?: boolean }) => {
-      sentMessages.push({ message, options });
-    },
-    appendEntry: () => undefined,
-  };
-
-  piIntercomExtension(pi as never);
-  pi.events.emit("subagent:control-intercom", {
-    to: "orchestrator",
-    message: "subagent needs attention\n\nworker needs attention in run 78f659a3.",
+for (const sender of ["control", "result"] as const) {
+  test(`subagent ${sender} intercom events reach the current orchestrator session`, async () => {
+    const { default: piIntercomExtension } = await import("./index.ts");
+    const harness = createExtensionHarness("orchestrator");
+    const acks: unknown[] = [];
+    harness.pi.events.on("subagent:result-intercom-delivery", (ack) => acks.push(ack));
+    try {
+      piIntercomExtension(harness.pi as never);
+      await harness.emitLifecycle("session_start");
+      harness.pi.events.emit(`subagent:${sender}-intercom`, {
+        to: "orchestrator", requestId: "relay-1", message: "worker update from run 78f659a3",
+      });
+      assert.equal(harness.sentMessages.length, 1);
+      assert.equal(harness.sentMessages[0]?.message.customType, "intercom_message");
+      assert.match(harness.sentMessages[0]?.message.content ?? "", /worker update from run 78f659a3/);
+      assert.deepEqual(acks, sender === "result" ? [{ requestId: "relay-1", delivered: true }] : []);
+    } finally {
+      await harness.emitLifecycle("session_shutdown");
+    }
   });
-  await new Promise((resolve) => setImmediate(resolve));
+}
 
-  assert.equal(sentMessages.length, 1);
-  assert.equal(sentMessages[0]?.message.customType, "intercom_message");
-  assert.match(sentMessages[0]?.message.content ?? "", /From subagent-control/);
-  assert.match(sentMessages[0]?.message.content ?? "", /worker needs attention in run 78f659a3/);
-});
-
-test("subagent result intercom events reach the current orchestrator session", async () => {
-  const { default: piIntercomExtension } = await import("./index.ts");
-  const events = new EventEmitter();
-  const sentMessages: Array<{ message: { customType?: string; content?: string }; options?: { triggerTurn?: boolean } }> = [];
-  const deliveryAcks: unknown[] = [];
-  events.on("subagent:result-intercom-delivery", (payload) => deliveryAcks.push(payload));
-  const pi = {
-    getSessionName: () => "orchestrator",
-    events: {
-      on: (channel: string, handler: (payload: unknown) => void) => {
-        events.on(channel, handler);
-        return () => events.off(channel, handler);
-      },
-      emit: (channel: string, payload: unknown) => events.emit(channel, payload),
-    },
-    on: () => undefined,
-    registerMessageRenderer: () => undefined,
-    registerTool: () => undefined,
-    registerCommand: () => undefined,
-    registerShortcut: () => undefined,
-    sendMessage: (message: { customType?: string; content?: string }, options?: { triggerTurn?: boolean }) => {
-      sentMessages.push({ message, options });
-    },
-    appendEntry: () => undefined,
-  };
-
-  piIntercomExtension(pi as never);
-  pi.events.emit("subagent:result-intercom", {
-    to: "orchestrator",
-    requestId: "result-1",
-    message: "subagent result\n\nRun: 78f659a3\nAgent: worker\nStatus: completed",
+for (const state of ["disabled", "before start", "after shutdown"] as const) {
+  test(`subagent relays do not deliver ${state}`, async () => {
+    const { default: piIntercomExtension } = await import("./index.ts");
+    await withIntercomConfig({ enabled: state !== "disabled" }, async () => {
+      const harness = createExtensionHarness("orchestrator");
+      const acks: Array<{ requestId: string; delivered: boolean }> = [];
+      harness.pi.events.on("subagent:result-intercom-delivery", (ack) => acks.push(ack as typeof acks[number]));
+      try {
+        piIntercomExtension(harness.pi as never);
+        if (state !== "before start") await harness.emitLifecycle("session_start");
+        if (state === "after shutdown") await harness.emitLifecycle("session_shutdown");
+        harness.pi.events.emit("subagent:control-intercom", { to: "orchestrator", message: "control" });
+        harness.pi.events.emit("subagent:result-intercom", { to: "orchestrator", requestId: "inactive", message: "result" });
+        assert.deepEqual(harness.sentMessages, []);
+        assert.deepEqual(acks.map(({ requestId, delivered }) => ({ requestId, delivered })), [{ requestId: "inactive", delivered: false }]);
+      } finally {
+        await harness.emitLifecycle("session_shutdown");
+      }
+    });
   });
-  await new Promise((resolve) => setImmediate(resolve));
+}
 
-  assert.equal(sentMessages.length, 1);
-  assert.equal(sentMessages[0]?.message.customType, "intercom_message");
-  assert.match(sentMessages[0]?.message.content ?? "", /From subagent-result/);
-  assert.match(sentMessages[0]?.message.content ?? "", /Status: completed/);
-  assert.deepEqual(deliveryAcks, [{ requestId: "result-1", delivered: true }]);
+test("subagent relay listeners survive session restart without duplicate delivery", async () => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const harness = createExtensionHarness("orchestrator");
+  const acks: unknown[] = [];
+  harness.pi.events.on("subagent:result-intercom-delivery", (ack) => acks.push(ack));
+  try {
+    piIntercomExtension(harness.pi as never);
+    for (const requestId of ["first", "second"]) {
+      await harness.emitLifecycle("session_start");
+      harness.pi.events.emit("subagent:control-intercom", { to: "orchestrator", message: `control-${requestId}` });
+      harness.pi.events.emit("subagent:result-intercom", { to: "orchestrator", requestId, message: `result-${requestId}` });
+      await harness.emitLifecycle("session_shutdown");
+    }
+    assert.deepEqual(acks, [{ requestId: "first", delivered: true }, { requestId: "second", delivered: true }]);
+    assert.equal(harness.sentMessages.length, 4);
+    assert.match(harness.sentMessages[2]?.message.content ?? "", /control-second/);
+    assert.match(harness.sentMessages[3]?.message.content ?? "", /result-second/);
+  } finally {
+    await harness.emitLifecycle("session_shutdown");
+  }
 });
 
 function fakeForegroundDetach(harness: ReturnType<typeof createExtensionHarness>, reply: boolean | undefined, childIndex = 0) {
@@ -5954,6 +5942,36 @@ test("foreground result relay delivers and acknowledges after a sibling refuses 
     assert.deepEqual(acks, [{ requestId: "parallel-result", delivered: true }]);
     assert.equal(harness.entries.filter(({ type }) => type === "intercom_detach_refused").length, 1);
     assert.match(harness.sentMessages[0]?.message.content ?? "", /sibling result/);
+  } finally {
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
+test("a detach response after restart does not deliver a result into the new runtime", async () => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { cleanup } = await setupClients();
+  const harness = createExtensionHarness("restart-relay", { hasUI: true, isIdle: () => false });
+  const fake = fakeForegroundDetach(harness, undefined);
+  const acks: Array<{ requestId: string; delivered: boolean }> = [];
+  harness.pi.events.on("subagent:result-intercom-delivery", (ack) => acks.push(ack as typeof acks[number]));
+  try {
+    piIntercomExtension(harness.pi as never);
+    await harness.emitLifecycle("session_start");
+    await harness.emitLifecycle("agent_start");
+    await harness.emitLifecycle("tool_execution_start", { toolCallId: "restart-tool", toolName: "subagent" });
+    fake.lifecycle("started");
+    harness.pi.events.emit("subagent:result-intercom", {
+      to: "restart-relay", requestId: "old-generation", source: "foreground", message: "old result",
+      runId: fake.route.runId, agent: fake.route.agent, index: 0,
+    });
+    assert.equal(fake.requests.length, 1);
+    await harness.emitLifecycle("session_shutdown");
+    await harness.emitLifecycle("session_start");
+    harness.pi.events.emit("pi-intercom:detach-response", { ...(fake.requests[0] as object), accepted: true });
+    await waitForCondition(() => acks.length === 1, "old relay acknowledgment");
+    assert.deepEqual(acks.map(({ requestId, delivered }) => ({ requestId, delivered })), [{ requestId: "old-generation", delivered: false }]);
+    assert.deepEqual(harness.sentMessages, []);
   } finally {
     await harness.emitLifecycle("session_shutdown");
     await cleanup();
