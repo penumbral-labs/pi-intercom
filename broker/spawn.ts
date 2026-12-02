@@ -17,6 +17,8 @@ import {
   type BrokerConnectTarget,
 } from "./paths.ts";
 
+export { isBrokerHealthOkMessage };
+
 const INTERCOM_DIR = getIntercomDirPath();
 const EXTENSION_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
 const BROKER_PID = join(INTERCOM_DIR, "broker.pid");

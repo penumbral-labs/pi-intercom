@@ -1189,7 +1189,10 @@ test("broker reports socket delivery only after a receipt-promising receiver con
 const legacyBrokerMissingReason = "Session not found";
 const legacyBrokerReply = "The legacy peer answered";
 
-async function withFeaturelessBroker(run: (peer: SessionInfo, frameTypes: string[]) => Promise<void>): Promise<void> {
+async function withFeaturelessBroker(
+  run: (peer: SessionInfo, frameTypes: string[]) => Promise<void>,
+  beforeHealthReply?: () => void,
+): Promise<void> {
   const net = await import("node:net");
   const { getBrokerSocketPath, getIntercomDirPath } = await import("./broker/paths.ts");
   const { createMessageReader, writeMessage } = await import("./broker/framing.ts");
@@ -1208,6 +1211,7 @@ async function withFeaturelessBroker(run: (peer: SessionInfo, frameTypes: string
       // Match the pre-upgrade fork broker's registration, send results, and unknown-frame handling.
       switch (request.type) {
         case "health":
+          beforeHealthReply?.();
           writeMessage(socket, { type: "health_ok", requestId: request.requestId, protocol: "pi-intercom", version: 1 });
           break;
         case "register":
@@ -1239,16 +1243,23 @@ async function withFeaturelessBroker(run: (peer: SessionInfo, frameTypes: string
       }
     }, () => socket.destroy()));
   });
-  mkdirSync(getIntercomDirPath(), { recursive: true });
-  server.listen(getBrokerSocketPath());
-  await once(server, "listening");
+  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-legacy-"));
   try {
-    await run(peer, frameTypes);
+    await withEnv("PI_CODING_AGENT_DIR", agentDir, async () => {
+      mkdirSync(getIntercomDirPath(), { recursive: true });
+      server.listen(getBrokerSocketPath());
+      await once(server, "listening");
+      try {
+        await run(peer, frameTypes);
+      } finally {
+        const closed = once(server, "close");
+        server.close();
+        for (const socket of sockets) socket.destroy();
+        await closed;
+      }
+    });
   } finally {
-    const closed = once(server, "close");
-    server.close();
-    for (const socket of sockets) socket.destroy();
-    await closed;
+    rmSync(agentDir, { recursive: true, force: true });
   }
 }
 
@@ -1272,7 +1283,7 @@ for (const delivered of [true, false]) {
 }
 
 test("intercom ask resolves on a featureless broker", { concurrency: false }, async () => {
-  await withFeaturelessBroker(async (peer) => {
+  await withIntercomScope(undefined, () => withFeaturelessBroker(async (peer) => {
     const { default: piIntercomExtension } = await import("./index.ts");
     const harness = createExtensionHarness("legacy-asker");
     try {
@@ -1285,7 +1296,7 @@ test("intercom ask resolves on a featureless broker", { concurrency: false }, as
     } finally {
       await harness.emitLifecycle("session_shutdown");
     }
-  });
+  }));
 });
 
 test("IntercomClient refuses cancelMessage without writing a frame on a featureless broker", { concurrency: false }, async () => {
@@ -1316,6 +1327,25 @@ test("IntercomClient refuses scoped registration before writing a register frame
       await client.disconnect();
     }
   });
+});
+
+test("IntercomClient can send after disconnect overlaps a scoped refusal from a featureless broker", { concurrency: false }, async () => {
+  const client = new IntercomClient();
+  let disconnecting: Promise<void> | undefined;
+  await withFeaturelessBroker(async (peer) => {
+    try {
+      await assert.rejects(connectClientWithScope(client, "legacy-isolated", "reused-client", "reused-client"), { code: "E_SCOPE_UNSUPPORTED" });
+      assert.ok(disconnecting);
+      await disconnecting;
+      assert.equal(client.isConnected(), false);
+
+      await connectClientWithScope(client, undefined, "reused-client", "reused-client");
+      assert.equal((await client.send(peer.id, { text: "Send after reconnect" })).delivered, true);
+      assert.equal(client.isConnected(), true);
+    } finally {
+      await client.disconnect();
+    }
+  }, () => { disconnecting = client.disconnect(); });
 });
 
 test("IntercomClient registers in the default scope without a health preflight on a featureless broker", { concurrency: false }, async () => {

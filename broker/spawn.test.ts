@@ -5,11 +5,11 @@ import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getIntercomDirPath } from "./paths.ts";
-import { isBrokerHealthOkMessage } from "./protocol.ts";
 import {
   getBrokerLaunchSpec,
   getBrokerSpawnOptions,
   getTsxLoaderPath,
+  isBrokerHealthOkMessage,
 } from "./spawn.ts";
 
 test("getTsxLoaderPath resolves the tsx loader via module resolution", () => {

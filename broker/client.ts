@@ -224,13 +224,7 @@ export class IntercomClient extends EventEmitter {
       let settled = false;
       const timeout = setTimeout(() => {
         if (!this._sessionId) {
-          cleanupConnectionAttempt();
-          cleanupSocketListeners();
-          if (this.socket === socket) {
-            this.socket = null;
-          }
-          socket.destroy();
-          reject(new Error("Connection timeout"));
+          onError(new Error("Connection timeout"));
         }
       }, 10000);
       
@@ -250,6 +244,7 @@ export class IntercomClient extends EventEmitter {
         cleanupSocketListeners();
         if (this.socket === socket) {
           this.socket = null;
+          this.disconnecting = false;
         }
         socket.destroy();
         reject(err);
