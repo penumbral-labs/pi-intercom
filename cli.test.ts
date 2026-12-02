@@ -12,6 +12,7 @@ import {
   type CliClient,
 } from "./cli.ts";
 import { parseCrossMachineTarget } from "./cross-machine-discovery.ts";
+import { sendCrossMachine } from "./cross-machine-transport.ts";
 import type { CrossMachineProvenance, Message, SessionInfo, SessionRegistration } from "./types.ts";
 
 class MemorySink {
@@ -251,6 +252,27 @@ test("runCli treats name@machine as an explicit remote address before local deli
   });
   assert.equal(code, 0);
   assert.equal(client.sends.length, 0);
+});
+
+test("runCli reports a stable reason for an ambiguous remote roster name", async () => {
+  const client = new FakeClient();
+  const out = new MemorySink();
+  const code = await runCli(["send", "--to", "reviewer@workstation", "--text", "hi", "--json"], {
+    client,
+    out,
+    crossMachineSend: (target, text, origin) => sendCrossMachine(target, text, origin, {
+      run: async (command, args) => {
+        if (command === "herdr") return { code: 0, stdout: "[]", stderr: "" };
+        assert.equal(args.at(-1), "pi-intercom list --json");
+        return { code: 0, stderr: "", stdout: JSON.stringify({ ok: true, sessions: [
+          { name: "reviewer", id: "first" }, { name: "Reviewer", id: "second" },
+        ] }) };
+      },
+    }),
+  });
+  assert.equal(code, 1);
+  assert.equal(JSON.parse(out.text()).reason, "E_RELAY_TARGET_AMBIGUOUS");
+  assert.deepEqual(client.sends, []);
 });
 
 test("runCli and discovery share the explicit remote address corpus", async () => {

@@ -38,6 +38,10 @@ const machines = machineList([
 ]);
 const agents = agentList([{ name: "reviewer", sessionId: fakeSessionId }]);
 
+function roster(sessions: Array<{ name: string; id: string }>): string {
+  return JSON.stringify({ ok: true, sessions });
+}
+
 test("parses the supported explicit remote address forms", () => {
   assert.deepEqual(parseCrossMachineTarget("reviewer@Workstation"), {
     agentTarget: "reviewer",
@@ -87,7 +91,7 @@ test("listMachineAgents reports each Pi session's cwd and status", async () => {
   ]);
 });
 
-test("unnamed remote Pi sessions are listed and targetable by session id", async () => {
+test("Herdr lists unnamed Pi panes; the SSH roster supplies their targetable session id", async () => {
   // Herdr omits `name` for panes that were never renamed.
   const unnamed = JSON.stringify({ result: { agents: [
     { agent: "pi", agent_session: { kind: "path", value: `/home/user/.pi/agent/sessions/x/2026_${fakeSessionId}.jsonl` } },
@@ -96,26 +100,28 @@ test("unnamed remote Pi sessions are listed and targetable by session id", async
   assert.deepEqual(parseRemoteAgents(unnamed), [{ name: fakeSessionId, sessionId: fakeSessionId }]);
 
   const run: CommandRunner = async (_command, args) => (
-    args[0] === "machine" ? { code: 0, stdout: machines, stderr: "" } : { code: 0, stdout: unnamed, stderr: "" }
+    args[0] === "machine" ? { code: 0, stdout: machines, stderr: "" } : {
+      code: 0, stdout: roster([{ name: "(unnamed)", id: fakeSessionId }]), stderr: "",
+    }
   );
   const match = await discoverRemoteAgent(`${fakeSessionId}@workstation`, { run, herdrBin: "herdr", remoteCommand: "pi-intercom" });
   assert.equal(match.agent.sessionId, fakeSessionId);
 });
 
 test("explicit machine label restricts discovery to the unique known machine", async () => {
-  const calls: Array<{ args: string[]; timeoutMs?: number }> = [];
-  const run: CommandRunner = async (_command, args, _stdin, timeoutMs) => {
-    calls.push({ args, timeoutMs });
+  const calls: Array<{ command: string; args: string[]; timeoutMs?: number }> = [];
+  const run: CommandRunner = async (command, args, _stdin, timeoutMs) => {
+    calls.push({ command, args, timeoutMs });
     if (args[0] === "machine") return { code: 0, stdout: machines, stderr: "" };
-    return { code: 0, stdout: agents, stderr: "" };
+    return { code: 0, stdout: roster([{ name: "reviewer", id: fakeSessionId }]), stderr: "" };
   };
 
   const match = await discoverRemoteAgent("REVIEWER@workstation", { run, herdrBin: "herdr", remoteCommand: "pi-intercom" });
 
   assert.equal(match.machine.label, "Workstation");
-  assert.deepEqual(calls.map((call) => call.args), [
-    ["machine", "list", "--json"],
-    ["--machine", "Workstation", "agent", "list"],
+  assert.deepEqual(calls.map(({ command, args }) => [command, ...args]), [
+    ["herdr", "machine", "list", "--json"],
+    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "workstation.example", "pi-intercom list --json"],
   ]);
   assert.equal(calls.every((call) => call.timeoutMs === DISCOVERY_TIMEOUT_MS), true);
 });
@@ -217,11 +223,11 @@ test("malformed or non-explicit addresses fail closed without invoking Herdr", a
 test("duplicate exact agent names on the selected machine are ambiguous", async () => {
   const run: CommandRunner = async (_command, args) => {
     if (args[0] === "machine") return { code: 0, stdout: machines, stderr: "" };
-    return { code: 0, stdout: agentList([{ name: "reviewer" }, { name: "Reviewer" }]), stderr: "" };
+    return { code: 0, stdout: roster([{ name: "reviewer", id: "first" }, { name: "Reviewer", id: "second" }]), stderr: "" };
   };
   await assert.rejects(
     discoverRemoteAgent("reviewer@workstation", { run, herdrBin: "herdr", remoteCommand: "pi-intercom" }),
-    /Multiple live Pi agents.*target is ambiguous\. Address it as `<session-id>@workstation`/,
+    { code: "E_RELAY_TARGET_AMBIGUOUS" },
   );
 });
 
@@ -231,9 +237,9 @@ test("full session UUID selects the exact remote agent", async () => {
     if (args[0] === "machine") return { code: 0, stdout: machines, stderr: "" };
     return {
       code: 0,
-      stdout: agentList([
-        { name: fakeSessionId, sessionId: otherSessionId },
-        { name: "reviewer", sessionId: fakeSessionId },
+      stdout: roster([
+        { name: fakeSessionId, id: otherSessionId },
+        { name: "reviewer", id: fakeSessionId },
       ]),
       stderr: "",
     };
@@ -254,19 +260,17 @@ test("timeout and command failures clearly identify the selected machine as unre
     };
     await assert.rejects(
       discoverRemoteAgent("reviewer@workstation", { run, herdrBin: "herdr", remoteCommand: "pi-intercom", discoveryTimeoutMs: 123 }),
-      /machine "Workstation" is unreachable: (timed out|connection refused)/,
+      /Could not list intercom sessions on "workstation.example" over SSH: (timed out|connection refused)/,
     );
   }
 });
 
-test("a reachable selected machine reports an exact-match miss in Herdr and its intercom roster", async () => {
-  const run: CommandRunner = async (command, args) => {
-    if (args[0] === "machine") return { code: 0, stdout: machines, stderr: "" };
-    if (command === "ssh") return { code: 0, stdout: JSON.stringify({ ok: true, sessions: [] }), stderr: "" };
-    return { code: 0, stdout: agentList([]), stderr: "" };
-  };
+test("a reachable selected machine reports an exact-match miss in its intercom roster", async () => {
+  const run: CommandRunner = async (command) => command === "herdr"
+    ? { code: 0, stdout: machines, stderr: "" }
+    : { code: 0, stdout: roster([]), stderr: "" };
   await assert.rejects(
     discoverRemoteAgent("missing@workstation", { run, herdrBin: "herdr", remoteCommand: "pi-intercom" }),
-    /No live Pi agent.*exactly matches "missing" in `herdr agent list` or `pi-intercom list`/,
+    { code: "E_RELAY_TARGET_NOT_FOUND" },
   );
 });

@@ -109,10 +109,10 @@ export async function sendCrossMachine(
     remoteCommand,
     ...(deps.discoveryTimeoutMs === undefined ? {} : { discoveryTimeoutMs: deps.discoveryTimeoutMs }),
   });
-  const envelope: CrossMachineEnvelope = { version: 1, target: match.agent.sessionId ?? match.agent.name, text, origin, trust: "ssh-asserted" };
+  const envelope: CrossMachineEnvelope = { version: 1, target: match.agent.sessionId, text, origin, trust: "ssh-asserted" };
   const delivered = await run(
     "ssh",
-    [...(match.viaSsh ? DIRECT_SSH_OPTIONS : []), match.machine.target, `${remoteCommand} relay --envelope-stdin --json`],
+    [...DIRECT_SSH_OPTIONS, match.machine.target, `${remoteCommand} relay --envelope-stdin --json`],
     `${JSON.stringify(envelope)}\n`,
     deps.deliveryTimeoutMs ?? DELIVERY_TIMEOUT_MS,
   );

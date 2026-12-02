@@ -31,8 +31,8 @@ import {
 } from "./extension-api.ts";
 import { ReplyTracker } from "./reply-tracker.ts";
 import { homedir } from "node:os";
-import { join as joinPath, resolve as resolvePath } from "node:path";
-import { sameCwd } from "./cwd.ts";
+import { join as joinPath } from "node:path";
+import { resolveCwd, sameCwd } from "./cwd.ts";
 import { formatContextUsage } from "./format-context.ts";
 import { currentHerdrHost, openProjectPane, resolveTargetInCwd, waitForProjectSession, type ProjectPaneLaunch } from "./project-agent.ts";
 import { relaySenderName } from "./cross-machine-envelope.ts";
@@ -40,7 +40,7 @@ import { runCommand, sendCrossMachine } from "./cross-machine-transport.ts";
 import { listMachineAgents, listSavedMachines, parseCrossMachineTarget } from "./cross-machine-discovery.ts";
 import { formatHandoverMessage, generateHandoverBody, readGitState } from "./handover.ts";
 import { isIdleWakePending, releaseIdleWake, reserveIdleWake } from "./idle-wake.ts";
-import { attachmentFreshnessTag, pinFileAttachments } from "./attachment-freshness.ts";
+import { AttachmentNotRegularError, attachmentFreshnessTag, pinFileAttachments } from "./attachment-freshness.ts";
 
 const INTERCOM_TOOL_NAME = "intercom";
 const SUBAGENT_LIFECYCLE_EVENT = "task:subagent:lifecycle";
@@ -1461,6 +1461,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     })();
   }
   function shouldTriggerInboundMessage(entry: InboundMessageEntry, forceTrigger = false): boolean {
+    // Relay origin is unverified. Only a reply to an ask still waiting here may wake a turn.
+    if (entry.message.crossMachine && (!replyWaiter || entry.message.replyTo !== replyWaiter.replyTo)) {
+      return false;
+    }
     if (forceTrigger) {
       return true;
     }
@@ -1984,7 +1988,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     }
 
     const targetCwd = options.cwd && options.cwd !== "."
-      ? resolvePath(currentSession.cwd, options.cwd)
+      ? resolveCwd(currentSession.cwd, options.cwd)
       : currentSession.cwd;
     const existing = resolveTargetInCwd({
       sessions,
@@ -2188,7 +2192,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     } catch (error) {
       return {
         content: [{ type: "text", text: `Failed to send: ${getErrorMessage(error)}` }],
-        details: { error: true },
+        details: { error: true, ...(error instanceof AttachmentNotRegularError ? { code: error.code } : {}) },
       };
     }
   }
@@ -2982,7 +2986,7 @@ Usage:
             // Default to the current session's cwd; an explicit `cwd` overrides
             // (relative paths resolved against it, "." meaning the current cwd).
             const filterCwd = cwd && cwd !== "."
-              ? resolvePath(currentSession.cwd, cwd)
+              ? resolveCwd(currentSession.cwd, cwd)
               : currentSession.cwd;
 
             const otherSessions = sessions.filter(
@@ -3194,7 +3198,11 @@ Usage:
             rejectReplyWaiter(toError(error));
             return {
               content: [{ type: "text", text: `Failed: ${getErrorMessage(error)}` }],
-              details: { error: true, ...(questionId ? { messageId: questionId, deliveryState: latestDeliveryState(questionId, deliveryState) } : {}) },
+              details: {
+                error: true,
+                ...(error instanceof AttachmentNotRegularError ? { code: error.code } : {}),
+                ...(questionId ? { messageId: questionId, deliveryState: latestDeliveryState(questionId, deliveryState) } : {}),
+              },
             };
           }
         }
@@ -3244,7 +3252,7 @@ Usage:
           } catch (error) {
             return {
               content: [{ type: "text", text: `Failed to reply: ${getErrorMessage(error)}` }],
-              details: { error: true },
+              details: { error: true, ...(error instanceof AttachmentNotRegularError ? { code: error.code } : {}) },
             };
           }
         }

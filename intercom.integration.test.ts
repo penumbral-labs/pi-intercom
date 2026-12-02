@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { EventEmitter, once } from "node:events";
 import { Socket } from "node:net";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Component, TuiMouseEvent } from "@earendil-works/pi-tui";
 import type { MessageRenderer } from "@earendil-works/pi-coding-agent";
@@ -1310,6 +1310,7 @@ const legacyBrokerReply = "The legacy peer answered";
 async function withFeaturelessBroker(
   run: (peer: SessionInfo, frameTypes: string[]) => Promise<void>,
   beforeHealthReply?: () => void,
+  onAsk?: (askId: string, deliver: (from: SessionInfo, message: Message) => void) => void,
 ): Promise<void> {
   const net = await import("node:net");
   const { getBrokerSocketPath, getIntercomDirPath } = await import("./broker/paths.ts");
@@ -1346,15 +1347,18 @@ async function withFeaturelessBroker(
           }
           writeMessage(socket, { type: "delivered", messageId });
           if (expectsReply) {
-            writeMessage(socket, { type: "message", from: peer, message: {
-              id: "legacy-reply", replyTo: messageId, timestamp: Date.now(), content: { text: legacyBrokerReply },
-            } });
+            const deliver = (from: SessionInfo, message: Message) => writeMessage(socket, { type: "message", from, message });
+            if (onAsk) onAsk(messageId, deliver);
+            else deliver(peer, { id: "legacy-reply", replyTo: messageId, timestamp: Date.now(), content: { text: legacyBrokerReply } });
           }
           break;
         }
         case "unregister":
         case "presence":
         case "cancel_ask":
+          break;
+        case "message_receipt":
+          if (!onAsk) socket.destroy();
           break;
         default:
           socket.destroy();
@@ -1415,6 +1419,71 @@ test("intercom ask resolves on a featureless broker", { concurrency: false }, as
       await harness.emitLifecycle("session_shutdown");
     }
   }));
+});
+
+test("only replies to live own asks may wake an idle session from a relay", { concurrency: false }, async (t) => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  for (const inboundTrigger of ["always", "replies", "never"] as const) {
+    await t.test(inboundTrigger, async () => {
+      type Deliver = (from: SessionInfo, message: Message) => void;
+      let pending: { id: string; deliver: Deliver } | undefined;
+      await withIntercomScope(undefined, () => withFeaturelessBroker(async (peer) => {
+        await withIntercomConfig({ inboundTrigger }, async () => {
+          const harness = createExtensionHarness("relay-wake-asker", { hasUI: true });
+          const controller = new AbortController();
+          let ask: Promise<CapturedToolResult> | undefined;
+          try {
+            piIntercomExtension(harness.pi as never, "1.2.0");
+            await harness.emitLifecycle("session_start");
+            const tool = harness.tools.find((candidate) => candidate.name === "intercom")!;
+            ask = tool.execute("relay-wake-ask", { action: "ask", to: peer.id, message: "Can you reply?" }, controller.signal, undefined, harness.ctx);
+            await waitForCondition(() => pending !== undefined, "outgoing ask frame");
+            const { id: askId, deliver } = pending!;
+            const bridge = { ...peer, id: "relay-bridge", name: "reviewer@workstation" };
+            const relay: Message["crossMachine"] = {
+              type: "ssh-relay", version: 1, trust: "ssh-asserted",
+              origin: { name: "reviewer", machine: "workstation", sessionId: "remote-reviewer" },
+            };
+            const inject = (id: string, extra: Partial<Message> = {}) => deliver(extra.crossMachine ? bridge : peer, {
+              id, timestamp: Date.now(), content: { text: id }, ...extra,
+            });
+            inject("relay-unsolicited", { crossMachine: relay });
+            inject("relay-unrelated", { crossMachine: relay, replyTo: "not-our-ask" });
+            inject("relay-pending", { crossMachine: relay, replyTo: askId });
+            inject("relay-no-wake", { crossMachine: relay, replyTo: askId, noWake: true });
+            inject("local-unsolicited");
+            inject("local-reply", { replyTo: "other-local-message" });
+            inject("local-no-wake", { noWake: true });
+            await waitForCondition(() => harness.sentMessages.length === 7, "initial relay and local messages");
+
+            controller.abort();
+            assert.equal((await ask).details?.error, true);
+            inject("relay-stale", { crossMachine: relay, replyTo: askId });
+            inject("after-stale", { noWake: true });
+            await waitForCondition(() => harness.sentMessages.some((item) =>
+              (item.message.details as { message: Message }).message.id === "after-stale"), "post-stale barrier");
+            const injected = Object.fromEntries(harness.sentMessages.map(({ message, options }) => [
+              (message.details as { message: Message }).message.id, options?.triggerTurn === true,
+            ]));
+            assert.deepEqual(injected, {
+              "relay-unsolicited": false,
+              "relay-unrelated": false,
+              "relay-pending": inboundTrigger !== "never",
+              "relay-no-wake": false,
+              "local-unsolicited": inboundTrigger === "always",
+              "local-reply": inboundTrigger !== "never",
+              "local-no-wake": false,
+              "after-stale": false,
+            });
+          } finally {
+            controller.abort();
+            await ask;
+            await harness.emitLifecycle("session_shutdown");
+          }
+        });
+      }, undefined, (id, deliver) => { pending = { id, deliver }; }));
+    });
+  }
 });
 
 test("IntercomClient refuses cancelMessage without writing a frame on a featureless broker", { concurrency: false }, async () => {
@@ -3082,6 +3151,97 @@ test("intercom tool shows unique ID prefixes when names collide", { concurrency:
   } finally {
     await twinA.disconnect().catch(() => undefined);
     await twinB.disconnect().catch(() => undefined);
+    await cleanup();
+  }
+});
+
+test("list-cwd refreshes retargeted and previously missing symlinks", { concurrency: false }, async () => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { cleanup } = await setupClients();
+  const harness = createExtensionHarness("mutable-cwd-lister");
+  const left = new IntercomClient();
+  const right = new IntercomClient();
+  const base = mkdtempSync(path.join(tmpdir(), "intercom-mutable-cwd-"));
+  try {
+    for (const [peer, name] of [[left, "cwd-left"], [right, "cwd-rght"]] as const) {
+      const cwd = path.join(base, name);
+      mkdirSync(cwd);
+      await peer.connect({ name, cwd, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() }, name);
+    }
+    piIntercomExtension(harness.pi as never);
+    await harness.emitLifecycle("session_start");
+    const tool = harness.tools.find((candidate) => candidate.name === "intercom")!;
+    const current = path.join(base, "current");
+    const missing = path.join(base, "missing");
+    const list = (cwd: string) => tool.execute("list-mutable-cwd", { action: "list-cwd", cwd }, undefined, undefined, harness.ctx);
+    const includesPeer = (result: Awaited<ReturnType<typeof list>>, peer: IntercomClient) =>
+      result.content.some((part) => part.type === "text" && part.text.includes(`(${peer.sessionId})`));
+
+    symlinkSync(path.join(base, "cwd-left"), current, "junction");
+    assert.equal(includesPeer(await list(current), left), true);
+    rmSync(current, { recursive: true });
+    symlinkSync(path.join(base, "cwd-rght"), current, "junction");
+    const retargeted = await list(current);
+    const beforeCreation = await list(missing);
+    symlinkSync(path.join(base, "cwd-rght"), missing, "junction");
+    const afterCreation = await list(missing);
+    assert.deepEqual({
+      retargeted: [includesPeer(retargeted, left), includesPeer(retargeted, right)],
+      created: [includesPeer(beforeCreation, right), includesPeer(afterCreation, right)],
+    }, { retargeted: [false, true], created: [false, true] });
+  } finally {
+    await harness.emitLifecycle("session_shutdown");
+    await left.disconnect();
+    await right.disconnect();
+    await cleanup();
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("cwd-targeted tools follow a directory symlink before walking to its parent", { concurrency: false, skip: process.platform === "win32" }, async (t) => {
+  const base = mkdtempSync(path.join(tmpdir(), "intercom-cwd-parent-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const parent = path.join(base, "physical");
+  const child = path.join(parent, "child");
+  const link = path.join(base, "link");
+  mkdirSync(child, { recursive: true });
+  symlinkSync(child, link, "junction");
+  const { cleanup } = await setupClients();
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const harness = createExtensionHarness("cwd-parent-sender");
+  const peer = new IntercomClient();
+  try {
+    await peer.connect({ name: "physical-parent", cwd: parent, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() });
+    piIntercomExtension(harness.pi as never);
+    await harness.emitLifecycle("session_start");
+    const tool = harness.tools.find((candidate) => candidate.name === "intercom")!;
+    const cwd = `${path.relative(harness.ctx.cwd, link) || link}${path.sep}..`;
+    const execute = (action: string) => tool.execute(`cwd-parent-${action}`, {
+      action, cwd: action === "list-cwd" ? `${link}${path.sep}..` : cwd, message: action,
+    }, AbortSignal.timeout(3000), undefined, harness.ctx);
+    const received: Message[] = [];
+    let sentReply: Promise<SendResult> | undefined;
+    peer.on("message", (from: SessionInfo, message: Message) => {
+      received.push(message);
+      if (message.expectsReply) sentReply = peer.send(from.id, { text: "answer", replyTo: message.id });
+    });
+
+    await t.test("list-cwd", async () => {
+      const result = await execute("list-cwd");
+      assert.equal((result.details?.roster as { peers: number } | undefined)?.peers, 1);
+    });
+    await t.test("send", async () => {
+      assert.equal((await execute("send")).details?.delivered, true);
+      await waitForCondition(() => received.some((msg) => msg.content.text === "send"), "cwd-targeted send");
+    });
+    await t.test("ask", async () => {
+      assert.equal((await execute("ask")).details?.recipientLabel, "physical-parent");
+      assert.equal((await sentReply)?.delivered, true);
+      assert.equal(received.find((msg) => msg.expectsReply)?.content.text, "ask");
+    });
+  } finally {
+    await harness.emitLifecycle("session_shutdown");
+    await peer.disconnect();
     await cleanup();
   }
 });
@@ -6271,6 +6431,54 @@ test("file attachments pinned on send are tagged when they changed on disk befor
     await receiver.emitLifecycle("session_shutdown");
     await cleanup();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("attachment pinning and freshness return without waiting on a FIFO", { skip: process.platform === "win32" }, async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "pi-intercom-attachment-fifo-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const fifo = path.join(dir, "replaced.txt");
+  execFileSync("mkfifo", [fifo]);
+  const run = (body: string) => execFileSync(process.execPath, [...tsxImportArgs, "--input-type=module", "-e", `
+    import { attachmentFreshnessTag, pinFileAttachments } from ${JSON.stringify(new URL("./attachment-freshness.ts", import.meta.url).href)};
+    const attachment = { type: "file", name: process.argv[1], content: "original" };
+    ${body}
+  `, fifo], { timeout: 3000, encoding: "utf8" });
+
+  await t.test("pinning rejects a FIFO without a writer", () => {
+    assert.equal(run(`
+      try { pinFileAttachments([attachment]); }
+      catch (error) { console.log(error.code); }
+    `).trim(), "E_ATTACHMENT_NOT_REGULAR");
+  });
+  await t.test("freshness returns when a pinned file has become a FIFO", () => {
+    assert.equal(JSON.parse(run(`
+      const tag = attachmentFreshnessTag({ ...attachment, sha256: "0".repeat(64) });
+      console.log(JSON.stringify(Boolean(tag)));
+    `)), true);
+  });
+});
+
+test("the send tool refuses a non-regular file attachment", { concurrency: false }, async (t) => {
+  const { planner, cleanup } = await setupClients();
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const harness = createExtensionHarness("non-regular-attachment-sender");
+  const dir = mkdtempSync(path.join(tmpdir(), "pi-intercom-attachment-directory-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const received: Message[] = [];
+  planner.on("message", (_from: SessionInfo, message: Message) => received.push(message));
+  try {
+    piIntercomExtension(harness.pi as never);
+    await harness.emitLifecycle("session_start");
+    const tool = harness.tools.find((candidate) => candidate.name === "intercom")!;
+    const result = await tool.execute("send-non-regular-attachment", {
+      action: "send", to: "planner", message: "Attached.", attachments: [{ type: "file", name: dir, content: "" }],
+    }, new AbortController().signal, undefined, harness.ctx);
+    assert.deepEqual(result.details, { error: true, code: "E_ATTACHMENT_NOT_REGULAR" });
+    assert.deepEqual(received, []);
+  } finally {
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
   }
 });
 

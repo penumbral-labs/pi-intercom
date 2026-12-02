@@ -16,11 +16,17 @@ export interface RemoteAgent {
   status?: string;
 }
 
+type RegisteredRemoteAgent = RemoteAgent & { sessionId: string };
+
 export interface DiscoveredRemoteAgent {
   machine: SavedMachine;
-  agent: RemoteAgent;
-  /** Found in the machine's intercom roster over SSH rather than in Herdr. */
-  viaSsh?: boolean;
+  agent: RegisteredRemoteAgent;
+}
+
+export class RelayTargetError extends Error {
+  constructor(readonly code: "E_RELAY_TARGET_AMBIGUOUS" | "E_RELAY_TARGET_NOT_FOUND", message: string) {
+    super(message);
+  }
 }
 
 export interface DiscoveryDeps {
@@ -115,7 +121,7 @@ export async function listMachineAgents(machine: SavedMachine, deps: DiscoveryDe
   }
 }
 
-async function listSshAgents(host: string, deps: DiscoveryDeps & { remoteCommand: string }): Promise<RemoteAgent[]> {
+async function listSshAgents(host: string, deps: DiscoveryDeps & { remoteCommand: string }): Promise<RegisteredRemoteAgent[]> {
   const result = await deps.run("ssh", [...DIRECT_SSH_OPTIONS, host, `${deps.remoteCommand} list --json`], undefined, deps.discoveryTimeoutMs ?? DISCOVERY_TIMEOUT_MS);
   let listed: unknown;
   try {
@@ -124,9 +130,9 @@ async function listSshAgents(host: string, deps: DiscoveryDeps & { remoteCommand
     listed = undefined;
   }
   if (result.code === 0 && isRecord(listed) && listed.ok === true && Array.isArray(listed.sessions)) {
-    return listed.sessions.flatMap((row: unknown): RemoteAgent[] => {
+    return listed.sessions.flatMap((row: unknown): RegisteredRemoteAgent[] => {
       // The listing CLI registers itself; CLI bridges are not Pi sessions.
-      if (!isRecord(row) || typeof row.id !== "string" || row.model === "pi-intercom-cli") return [];
+      if (!isRecord(row) || typeof row.id !== "string" || !row.id || row.model === "pi-intercom-cli") return [];
       return [{
         name: typeof row.name === "string" && row.name && row.name !== "(unnamed)" ? row.name : row.id,
         sessionId: row.id,
@@ -143,13 +149,16 @@ async function listSshAgents(host: string, deps: DiscoveryDeps & { remoteCommand
   );
 }
 
-function findAgent(agents: RemoteAgent[], explicit: ReturnType<typeof parseCrossMachineTarget>, where: string): RemoteAgent | undefined {
-  const bySessionId = FULL_SESSION_UUID.test(explicit.agentTarget);
-  const matches = agents.filter((agent) => bySessionId
-    ? agent.sessionId === explicit.agentTarget
-    : agent.name.toLowerCase() === explicit.agentTarget.toLowerCase());
+function findAgent(agents: RegisteredRemoteAgent[], explicit: ReturnType<typeof parseCrossMachineTarget>, where: string, remoteCommand: string): RegisteredRemoteAgent {
+  const { agentTarget, machineLabel } = explicit;
+  const byId = agents.filter((agent) => agent.sessionId === agentTarget);
+  const matches = byId.length > 0 || FULL_SESSION_UUID.test(agentTarget) ? byId
+    : agents.filter((agent) => agent.name.toLowerCase() === agentTarget.toLowerCase());
   if (matches.length > 1) {
-    throw new Error(`Multiple live Pi agents on ${where} exactly match "${explicit.agentTarget}"; target is ambiguous. Address it as \`<session-id>@${explicit.machineLabel}\`.`);
+    throw new RelayTargetError("E_RELAY_TARGET_AMBIGUOUS", `Multiple live Pi agents on ${where} exactly match "${agentTarget}"; target is ambiguous. Address it as \`<session-id>@${machineLabel}\`.`);
+  }
+  if (!matches[0]) {
+    throw new RelayTargetError("E_RELAY_TARGET_NOT_FOUND", `No live Pi agent on ${where} exactly matches "${agentTarget}". Run \`${remoteCommand} list\` there to see session names.`);
   }
   return matches[0];
 }
@@ -171,17 +180,9 @@ export async function discoverRemoteAgent(
   if (selected.length === 1) {
     const machine = selected[0]!;
     const where = `saved Herdr machine "${machine.label}"`;
-    const herdrAgent = findAgent(await listMachineAgents(machine, deps), explicit, where);
-    if (herdrAgent) return { machine, agent: herdrAgent };
-    // A Pi session outside a Herdr pane is only in the machine's intercom roster.
-    const sshAgents = await listSshAgents(machine.target, deps).catch((error: Error) => {
-      throw new Error(`No live Pi agent on ${where} exactly matches "${explicit.agentTarget}" in \`herdr agent list\`. ${error.message}`);
-    });
-    const agent = findAgent(sshAgents, explicit, where);
-    if (!agent) {
-      throw new Error(`No live Pi agent on ${where} exactly matches "${explicit.agentTarget}" in \`herdr agent list\` or \`${deps.remoteCommand} list\`.`);
-    }
-    return { machine, agent, viaSsh: true };
+    // A Herdr transcript UUID need not be the ID registered with intercom.
+    const sshAgents = await listSshAgents(machine.target, deps);
+    return { machine, agent: findAgent(sshAgents, explicit, where, deps.remoteCommand) };
   }
   if (saved.length > 0) {
     throw new Error(`Saved Herdr machine "${explicit.machineLabel}" is disabled; enable it in Herdr to send there.`);
@@ -191,9 +192,6 @@ export async function discoverRemoteAgent(
   if (!SSH_HOST.test(host)) {
     throw new Error(`"${host}" is not a saved Herdr machine or a plain SSH host name (letters, digits, ".", "_", "-").`);
   }
-  const agent = findAgent(await listSshAgents(host, deps), explicit, `"${host}"`);
-  if (!agent) {
-    throw new Error(`No live Pi agent on "${host}" exactly matches "${explicit.agentTarget}". Run \`${deps.remoteCommand} list\` there to see session names.`);
-  }
-  return { machine: { label: host, target: host, enabled: true }, agent, viaSsh: true };
+  const agent = findAgent(await listSshAgents(host, deps), explicit, `"${host}"`, deps.remoteCommand);
+  return { machine: { label: host, target: host, enabled: true }, agent };
 }

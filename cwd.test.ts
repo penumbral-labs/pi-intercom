@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, symlinkSync, mkdirSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { normalizeCwd, sameCwd } from "./cwd.ts";
 
 test("sameCwd collapses a trailing slash", () => {
@@ -33,8 +33,26 @@ test("sameCwd collapses a symlink to its real target", () => {
   }
 });
 
+test("normalizeCwd follows a directory symlink before walking to its parent", { skip: process.platform === "win32" }, () => {
+  const base = mkdtempSync(join(tmpdir(), "cwd-link-parent-"));
+  try {
+    const parent = join(base, "physical");
+    const child = join(parent, "child");
+    const link = join(base, "link");
+    mkdirSync(child, { recursive: true });
+    symlinkSync(child, link, "junction");
+    assert.equal(normalizeCwd(`${link}/..`), realpathSync(parent));
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test("normalizeCwd falls back to the resolved path for a nonexistent dir", () => {
-  // realpathSync throws for a missing dir; normalizeCwd must still collapse the
-  // lexical variants rather than throw.
-  assert.equal(normalizeCwd("/no/such/dir/../dir"), "/no/such/dir");
+  const base = mkdtempSync(join(tmpdir(), "cwd-missing-"));
+  try {
+    const expected = join(base, "dir");
+    assert.equal(normalizeCwd(`${expected}${sep}..${sep}dir`), expected);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
 });

@@ -30,7 +30,7 @@ import {
   type CrossMachineEnvelope,
 } from "./cross-machine-envelope.ts";
 import { sendCrossMachine, type CrossMachineDelivery } from "./cross-machine-transport.ts";
-import { parseCrossMachineTarget } from "./cross-machine-discovery.ts";
+import { parseCrossMachineTarget, RelayTargetError } from "./cross-machine-discovery.ts";
 import type { CrossMachineProvenance, Message, SessionInfo, SessionRegistration } from "./types.ts";
 
 export const CLI_USAGE = `usage: pi-intercom <list|send|ask> [--to <name|session-id>] [--text <message>]
@@ -247,7 +247,8 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<nu
           else out.write(`delivered to ${relaySenderName({ name: remote.agent.name, machine: remote.machine.label })} over SSH\n`);
           return 0;
         } catch (error) {
-          return reportFailure(`explicit cross-machine delivery failed: ${error instanceof Error ? error.message : String(error)}`);
+          return reportFailure(`explicit cross-machine delivery failed: ${error instanceof Error ? error.message : String(error)}`, 1,
+            error instanceof RelayTargetError ? error.code : undefined);
         }
       }
       const result = await deps.client.send(opts.to as string, { text: opts.text as string, ...(opts.noWake ? { noWake: true } : {}) });

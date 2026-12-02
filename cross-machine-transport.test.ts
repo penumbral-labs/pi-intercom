@@ -17,10 +17,12 @@ const agents = JSON.stringify({ id: "cli:agent:list", result: { agents: [{
 }] } });
 const origin = { name: "worker", sessionId: fakeSessionId, machine: "laptop" };
 const intercomList = JSON.stringify({ ok: true, sessions: [{ name: "host", id: fakeSessionId, model: "m", cwd: "/" }] });
+const reviewerList = JSON.stringify({ ok: true, sessions: [{ name: "reviewer", id: fakeSessionId, model: "m" }] });
 
 function discoveryResult(command: string, args: string[]) {
   if (args[0] === "machine") return { code: 0, stdout: machines, stderr: "" };
   if (command === "herdr") return { code: 0, stdout: agents, stderr: "" };
+  if (args.at(-1)!.endsWith(" list --json")) return { code: 0, stdout: reviewerList, stderr: "" };
   return undefined;
 }
 
@@ -35,10 +37,7 @@ test("discovers only the selected machine and sends hostile message text only on
         { label: "disabled", target: "disabled.example", enabled: false },
       ]), stderr: "" };
     }
-    if (command === "herdr") {
-      return args[1] === "workstation" ? { code: 0, stdout: agents, stderr: "" } : { code: 0, stdout: JSON.stringify({ result: { agents: [] } }), stderr: "" };
-    }
-    return { code: 0, stdout: '{"ok":true}', stderr: "" };
+    return discoveryResult(command, args) ?? { code: 0, stdout: '{"ok":true}', stderr: "" };
   };
   const hostileText = 'hello; $(touch /tmp/nope)\n"quoted" && exit 9';
   const result = await sendCrossMachine("reviewer@workstation", hostileText, origin, {
@@ -50,11 +49,59 @@ test("discovers only the selected machine and sends hostile message text only on
   assert.equal(calls.some((call) => call.args.includes("disabled")), false);
   const ssh = calls.at(-1)!;
   assert.equal(ssh.command, "ssh");
-  assert.deepEqual(ssh.args, ["workstation.example", "/opt/pi tools/pi-intercom --profile trusted relay --envelope-stdin --json"]);
+  assert.deepEqual(ssh.args, ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "workstation.example", "/opt/pi tools/pi-intercom --profile trusted relay --envelope-stdin --json"]);
   assert.equal(ssh.args.some((arg) => arg.includes(hostileText)), false);
   assert.equal(JSON.parse(ssh.stdin!).text, hostileText);
   assert.equal(ssh.timeoutMs, DELIVERY_TIMEOUT_MS);
-  assert.equal(calls.filter((call) => call.command === "herdr").every((call) => call.timeoutMs === DISCOVERY_TIMEOUT_MS), true);
+  assert.equal(calls.slice(0, -1).every((call) => call.timeoutMs === DISCOVERY_TIMEOUT_MS), true);
+});
+
+test("a saved machine targets the registered id, not the Herdr transcript UUID", async () => {
+  const registeredId = "pinned-reviewer-session";
+  const relayedTargets: string[] = [];
+  const run: CommandRunner = async (command, args, stdin) => {
+    if (command === "herdr") return discoveryResult(command, args)!;
+    if (args.at(-1)!.endsWith(" list --json")) {
+      return { code: 0, stdout: JSON.stringify({ ok: true, sessions: [
+        { name: "reviewer", id: registeredId, model: "m" },
+        { name: "unrelated", id: fakeSessionId, model: "m" },
+      ] }), stderr: "" };
+    }
+    relayedTargets.push(JSON.parse(stdin!).target);
+    return { code: 0, stdout: '{"ok":true}', stderr: "" };
+  };
+
+  for (const recipient of ["reviewer", registeredId]) {
+    const result = await sendCrossMachine(`${recipient}@workstation`, "hi", origin, { run, herdrBin: "herdr" });
+    assert.equal(result.agent.sessionId, registeredId);
+  }
+  assert.deepEqual(relayedTargets, [registeredId, registeredId]);
+});
+
+test("a saved machine never relays to ambiguous or unregistered recipients", async (t) => {
+  for (const [description, sessions, code] of [
+    ["ambiguous roster name", [
+      { name: "reviewer", id: "first-reviewer", model: "m" },
+      { name: "Reviewer", id: "second-reviewer", model: "m" },
+    ], "E_RELAY_TARGET_AMBIGUOUS"],
+    ["Herdr-only agent", [{ name: "reviewer", id: fakeSessionId, model: "pi-intercom-cli" }], "E_RELAY_TARGET_NOT_FOUND"],
+    ["unregistered transcript UUID", [{ name: fakeSessionId, id: "unrelated", model: "m" }], "E_RELAY_TARGET_NOT_FOUND"],
+  ] as const) {
+    await t.test(description, async () => {
+      const relayedTargets: string[] = [];
+      const run: CommandRunner = async (command, args, stdin) => {
+        if (command === "herdr") return discoveryResult(command, args)!;
+        if (args.at(-1)!.endsWith(" list --json")) {
+          return { code: 0, stdout: JSON.stringify({ ok: true, sessions }), stderr: "" };
+        }
+        relayedTargets.push(JSON.parse(stdin!).target);
+        return { code: 0, stdout: '{"ok":true}', stderr: "" };
+      };
+      const recipient = description === "unregistered transcript UUID" ? fakeSessionId : "reviewer";
+      await assert.rejects(sendCrossMachine(`${recipient}@workstation`, "hi", origin, { run, herdrBin: "herdr" }), { code });
+      assert.deepEqual(relayedTargets, []);
+    });
+  }
 });
 
 test("delivers to a machine without Herdr over non-interactive SSH, addressed by session id", async () => {
