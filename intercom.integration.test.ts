@@ -5754,6 +5754,100 @@ test("subagent result intercom events reach the current orchestrator session", a
   assert.deepEqual(deliveryAcks, [{ requestId: "result-1", delivered: true }]);
 });
 
+function fakeForegroundDetach(harness: ReturnType<typeof createExtensionHarness>, reply: boolean | undefined, childIndex = 0) {
+  const requests: unknown[] = [];
+  const route = { runId: "Run-42", agent: "Review Worker", childIndex };
+  harness.pi.events.on("pi-intercom:detach-request", (payload) => {
+    requests.push(payload);
+    const request = payload as Partial<typeof route> & { requestId?: string };
+    if (reply !== undefined && request.requestId && request.runId === route.runId
+      && request.agent === route.agent && request.childIndex === route.childIndex) {
+      harness.pi.events.emit("pi-intercom:detach-response", { requestId: request.requestId, accepted: reply, ...route });
+    }
+  });
+  const lifecycle = (status: "started" | "completed") => harness.pi.events.emit("task:subagent:lifecycle", {
+    id: route.runId, agent: route.agent, description: "review", status, mode: "foreground",
+  });
+  return { route, requests, lifecycle };
+}
+
+for (const outcome of ["accepted", "refused", "timeout"] as const) {
+  test(`busy orchestrator routes child broker detach: ${outcome}`, { concurrency: false }, async () => {
+    await withIntercomConfig({ busyDelivery: "human-first" }, async () => {
+      const { default: piIntercomExtension } = await import("./index.ts");
+      const { planner, cleanup } = await setupClients();
+      const child = new IntercomClient();
+      let idle = true;
+      const harness = createExtensionHarness("detach-parent", { hasUI: true, isIdle: () => idle });
+      const fake = fakeForegroundDetach(harness, outcome === "accepted" ? true : outcome === "refused" ? false : undefined);
+      try {
+        piIntercomExtension(harness.pi as never, "1.2.0");
+        await harness.emitLifecycle("session_start");
+        const parent = await waitForSessionByName(planner, "detach-parent");
+        await child.connect({ name: "opaque-display-name", cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() }, "subagent-review-worker-run-42-1");
+        await harness.emitLifecycle("agent_start");
+        idle = false;
+        await harness.emitLifecycle("tool_execution_start", { toolCallId: "tool-42", toolName: "subagent" });
+        fake.lifecycle("started");
+        assert.equal((await child.send(parent.id, { text: "child update" })).delivered, true);
+        assert.equal(fake.requests.length, 1);
+        const request = fake.requests[0] as { requestId: string };
+        assert.ok(request.requestId);
+        assert.deepEqual(request, { requestId: request.requestId, ...fake.route });
+        if (outcome !== "accepted") {
+          assert.equal(harness.sentMessages.length, 0);
+          assert.equal(harness.entries.filter((entry) => entry.type === `intercom_detach_${outcome}`).length, 1);
+          idle = true;
+          await harness.emitLifecycle("agent_end");
+        }
+        await waitForCondition(() => harness.sentMessages.length === 1, "child broker message");
+        assert.match(harness.sentMessages[0]?.message.content ?? "", /child update/);
+        assert.deepEqual(harness.userMessages, []);
+
+        if (outcome === "accepted") {
+          assert.equal((await planner.send(parent.id, { text: "ordinary peer" })).delivered, true);
+          fake.lifecycle("completed");
+          assert.equal((await child.send(parent.id, { text: "completed child" })).delivered, true);
+          fake.lifecycle("started");
+          await harness.emitLifecycle("tool_execution_end", { toolCallId: "tool-42", toolName: "subagent" });
+          assert.equal((await child.send(parent.id, { text: "ended tool" })).delivered, true);
+          assert.equal(fake.requests.length, 1);
+          assert.equal(harness.sentMessages.length, 1, "ordinary messages stay under the configured busy policy");
+        }
+      } finally {
+        await harness.emitLifecycle("session_shutdown");
+        await child.disconnect();
+        await cleanup();
+      }
+    });
+  });
+}
+
+test("foreground control relay requests a child detach before delivering locally", { concurrency: false }, async () => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { cleanup } = await setupClients();
+  const harness = createExtensionHarness("detach-relay", { hasUI: true, isIdle: () => false });
+  const fake = fakeForegroundDetach(harness, true);
+  try {
+    piIntercomExtension(harness.pi as never);
+    await harness.emitLifecycle("session_start");
+    await harness.emitLifecycle("agent_start");
+    await harness.emitLifecycle("tool_execution_start", { toolCallId: "tool-42", toolName: "subagent" });
+    fake.lifecycle("started");
+    harness.pi.events.emit("subagent:control-intercom", {
+      to: "detach-relay", source: "foreground", message: "child needs attention",
+      event: { runId: fake.route.runId, agent: fake.route.agent, index: 0 },
+      childIntercomTarget: "subagent-review-worker-run-42-1",
+    });
+    await waitForCondition(() => harness.sentMessages.length === 1, "local control relay");
+    assert.equal(fake.requests.length, 1);
+    assert.match(harness.sentMessages[0]?.message.content ?? "", /child needs attention/);
+  } finally {
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
 test("subagent relay events wake an idle orchestrator and steer a busy one", { concurrency: false }, async () => {
   const { default: piIntercomExtension } = await import("./index.ts");
   const { cleanup } = await setupClients();

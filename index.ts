@@ -43,6 +43,9 @@ import { isIdleWakePending, releaseIdleWake, reserveIdleWake } from "./idle-wake
 import { attachmentFreshnessTag, pinFileAttachments } from "./attachment-freshness.ts";
 
 const INTERCOM_TOOL_NAME = "intercom";
+const SUBAGENT_LIFECYCLE_EVENT = "task:subagent:lifecycle";
+const INTERCOM_DETACH_REQUEST_EVENT = "pi-intercom:detach-request";
+const INTERCOM_DETACH_RESPONSE_EVENT = "pi-intercom:detach-response";
 const SUBAGENT_CONTROL_INTERCOM_EVENT = "subagent:control-intercom";
 const SUBAGENT_RESULT_INTERCOM_EVENT = "subagent:result-intercom";
 const SUBAGENT_RESULT_INTERCOM_DELIVERY_EVENT = "subagent:result-intercom-delivery";
@@ -565,7 +568,17 @@ function sessionIdPrefixes(sessions: SessionInfo[]): Map<string, string> {
   }
   return prefixes;
 }
-function parseSubagentIntercomPayload(payload: unknown): { to: string; message: string; requestId?: string } | null {
+interface ForegroundSubagentRoute {
+  runId: string;
+  agent: string;
+  childIndex: number;
+}
+function foregroundSubagentTarget({ runId, agent, childIndex }: ForegroundSubagentRoute): string {
+  // Match the stable identity claimed by the Subagents Intercom bridge, not the mutable Pi session name.
+  const sanitize = (value: string) => value.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "agent";
+  return `subagent-${sanitize(agent)}-${sanitize(runId)}-${childIndex + 1}`;
+}
+function parseSubagentIntercomPayload(payload: unknown): { to: string; message: string; requestId?: string; route?: ForegroundSubagentRoute } | null {
   if (typeof payload !== "object" || payload === null) {
     return null;
   }
@@ -574,7 +587,13 @@ function parseSubagentIntercomPayload(payload: unknown): { to: string; message: 
     return null;
   }
   const requestId = typeof record.requestId === "string" ? record.requestId : undefined;
-  return { to: record.to, message: record.message, ...(requestId ? { requestId } : {}) };
+  // Controls carry the route in event; result relays carry it at the top level.
+  const child = record.event && typeof record.event === "object" ? record.event as Record<string, unknown> : record;
+  const route = record.source === "foreground" && typeof child.runId === "string" && typeof child.agent === "string"
+    && typeof child.index === "number" && Number.isSafeInteger(child.index) && child.index >= 0
+    ? { runId: child.runId, agent: child.agent, childIndex: child.index }
+    : undefined;
+  return { to: record.to, message: record.message, requestId, route };
 }
 function parseOutboxRequestPayload(payload: unknown): { ok: true; request: IntercomOutboxRequestV1 } | { ok: false; requestId?: string; extensionId?: string; extensionName?: string; detail: string } {
   if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
@@ -771,6 +790,52 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     clearHeldInboundTimer();
   }
   const activeTools = new Map<string, string>();
+  const liveSubagentChildren = new Map<string, { route: ForegroundSubagentRoute; toolCallId: string }>();
+  pi.events.on(SUBAGENT_LIFECYCLE_EVENT, (payload) => {
+    if (!getLiveContext() || !payload || typeof payload !== "object") return;
+    const { id, agent, mode, status } = payload as Record<string, unknown>;
+    if (mode !== "foreground" || typeof id !== "string" || !id || typeof agent !== "string" || !agent) return;
+    // The 0.90 lifecycle event describes a single foreground run and has no child index.
+    const route = { runId: id, agent, childIndex: 0 };
+    const target = foregroundSubagentTarget(route);
+    if (status === "started") {
+      const toolCallId = Array.from(activeTools).reverse().find(([, name]) => name === "subagent")?.[0];
+      if (toolCallId) liveSubagentChildren.set(target, { route, toolCallId });
+    } else if (status === "completed" || status === "failed" || status === "aborted") {
+      liveSubagentChildren.delete(target);
+    }
+  });
+  async function requestSubagentDetach(route: ForegroundSubagentRoute, generation: number): Promise<boolean> {
+    const requestId = randomUUID();
+    const result = await new Promise<"accepted" | "refused" | "timeout">((resolve) => {
+      let settled = false;
+      const finish = (outcome: "accepted" | "refused" | "timeout") => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        unsubscribe();
+        resolve(outcome);
+      };
+      const unsubscribe = pi.events.on(INTERCOM_DETACH_RESPONSE_EVENT, (payload) => {
+        if (!payload || typeof payload !== "object") return;
+        const response = payload as Partial<ForegroundSubagentRoute> & { requestId?: string; accepted?: boolean };
+        if (response.requestId === requestId && response.runId === route.runId
+          && response.agent === route.agent && response.childIndex === route.childIndex && typeof response.accepted === "boolean") {
+          finish(response.accepted ? "accepted" : "refused");
+        }
+      });
+      const timer = setTimeout(() => finish("timeout"), 250);
+      try {
+        pi.events.emit(INTERCOM_DETACH_REQUEST_EVENT, { requestId, ...route });
+      } catch {
+        finish("timeout");
+      }
+    });
+    if (result !== "accepted" && getLiveContext(runtimeContext, generation)) {
+      pi.appendEntry(`intercom_detach_${result}`, { requestId, target: route, timestamp: Date.now() });
+    }
+    return result === "accepted";
+  }
   const replyTracker = new ReplyTracker();
 
   const seenInboundMessages = new Map<string, number>();
@@ -1489,7 +1554,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       heldInboundTimer.unref();
     }
   }
-  function handleIncomingMessage(ctx: ExtensionContext, from: SessionInfo, message: Message): void {
+  function handleIncomingMessage(ctx: ExtensionContext, from: SessionInfo, message: Message, detachAccepted?: boolean): void {
     const messageGeneration = runtimeGeneration;
     const liveContext = getLiveContext(ctx, messageGeneration);
     if (!liveContext) {
@@ -1506,9 +1571,18 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     }
     const seenAt = seenInboundMessages.get(`${from.id}\0${message.id}`);
     const alreadyAccepted = seenAt !== undefined && Date.now() - seenAt <= INBOUND_MESSAGE_DEDUPE_RETENTION_MS;
+    const child = detachAccepted === undefined && !matchesReplyWaiter && !alreadyAccepted && agentRunning && !liveContext.isIdle()
+      ? liveSubagentChildren.get(from.id)
+      : undefined;
+    if (child) {
+      void requestSubagentDetach(child.route, messageGeneration).then((accepted) => {
+        if (getLiveContext(liveContext, messageGeneration)) handleIncomingMessage(liveContext, from, message, accepted);
+      });
+      return;
+    }
     // Refuse before any proof receipt, so the sender hears "not delivered" instead of "delivered".
     // A duplicate of an accepted message stays a duplicate.
-    if (!matchesReplyWaiter && !alreadyAccepted && !isBusyAutoReplyAsk(message) && !liveContext.hasUI && !liveContext.isIdle() && agentRunning) {
+    if (!detachAccepted && !matchesReplyWaiter && !alreadyAccepted && !isBusyAutoReplyAsk(message) && !liveContext.hasUI && !liveContext.isIdle() && agentRunning) {
       emitMessageReceipt(message.id, "expired", BUSY_NON_INTERACTIVE_DETAIL);
       return;
     }
@@ -1537,7 +1611,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     emitMessageReceipt(receivedMessage.id, "acknowledged", "accepted by receiver");
     const entry = { from, message: receivedMessage, replyCommand, bodyText };
     // Busy without an agent run cannot steer; manual compaction can discard an appended custom entry.
-    if (heldInboundMessages.length > 0 || (!liveContext.isIdle() && (!agentRunning || (config.busyDelivery === "human-first" && liveContext.hasUI)))) {
+    if (detachAccepted) {
+      sendIncomingBrokerMessage(entry, "trigger", messageGeneration);
+    } else if (heldInboundMessages.length > 0 || (!liveContext.isIdle() && (!agentRunning || (config.busyDelivery === "human-first" && liveContext.hasUI)))) {
       holdIncomingBrokerMessage(entry, liveContext, messageGeneration);
     } else {
       deliverIncomingBrokerMessage(entry, liveContext, messageGeneration);
@@ -2184,6 +2260,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     agentRunning = false;
     expireHeldInboundMessages("session replaced before injection");
     activeTools.clear();
+    liveSubagentChildren.clear();
     startNamePoll();
     const startupGeneration = runtimeGeneration;
     startupConnectTimer = setTimeout(() => {
@@ -2222,9 +2299,18 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       if (!relayStillLive()) {
         return;
       }
-      if (currentSessionTargetMatches(parsed.to)) {
+      const deliverLocally = async () => {
+        const route = parsed.route;
+        const child = route ? liveSubagentChildren.get(foregroundSubagentTarget(route)) : undefined;
+        if (child && route?.runId === child.route.runId && route.agent === child.route.agent && getLiveContext()?.isIdle() === false) {
+          await requestSubagentDetach(child.route, relayGeneration);
+        }
+        if (!relayStillLive()) return;
         deliverLocalSubagentRelayMessage(options.sender, options.status, parsed.message);
         if (options.acknowledge) emitResultDelivery(parsed.requestId, true);
+      };
+      if (currentSessionTargetMatches(parsed.to)) {
+        await deliverLocally();
         return;
       }
 
@@ -2244,8 +2330,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         return;
       }
       if (currentSessionTargetMatches(parsed.to, target, activeClient)) {
-        deliverLocalSubagentRelayMessage(options.sender, options.status, parsed.message);
-        if (options.acknowledge) emitResultDelivery(parsed.requestId, true);
+        await deliverLocally();
         return;
       }
 
@@ -2321,6 +2406,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     agentRunning = false;
     expireHeldInboundMessages("session shut down before injection");
     activeTools.clear();
+    liveSubagentChildren.clear();
     if (client) {
       await client.disconnect();
       client = null;
@@ -2352,6 +2438,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     agentRunning = true;
     if (runtimeContext) flushHeldInboundMessages(runtimeContext, runtimeGeneration);
     activeTools.clear();
+    liveSubagentChildren.clear();
     syncPresenceStatus();
   });
   pi.on("tool_execution_start", (event) => {
@@ -2366,6 +2453,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       return;
     }
     activeTools.delete(event.toolCallId);
+    for (const [target, child] of liveSubagentChildren) {
+      if (child.toolCallId === event.toolCallId) liveSubagentChildren.delete(target);
+    }
     syncPresenceStatus();
   });
   pi.on("agent_end", () => {
@@ -2374,6 +2464,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     }
     agentRunning = false;
     activeTools.clear();
+    liveSubagentChildren.clear();
     syncPresenceStatus();
   });
   pi.on("turn_start", (_event, ctx) => {
