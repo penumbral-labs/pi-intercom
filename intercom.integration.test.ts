@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -325,6 +325,17 @@ async function connectRawRegistered(sessionId: string, name: string, sessionOver
   }
 }
 
+async function connectRawFixture(t: TestContext, cleanup: () => Promise<void>, ...args: Parameters<typeof connectRawRegistered>) {
+  let socket: Socket | undefined;
+  t.after(async () => {
+    socket?.destroy();
+    await cleanup();
+  });
+  const peer = await connectRawRegistered(...args);
+  socket = peer.socket;
+  return peer;
+}
+
 for (const response of ["malformed", "silent"] as const) {
   test(`connectRawRegistered closes its socket after a ${response} registration response`, async () => {
     const net = await import("node:net");
@@ -522,10 +533,18 @@ async function setupClients(brokerPreload?: string) {
     stdio: ["ignore", "pipe", "pipe"],
   });
 
+  const planner = new IntercomClient();
+  const orchestrator = new IntercomClient();
+  const cleanup = async () => {
+    await planner.disconnect().catch(() => undefined);
+    await orchestrator.disconnect().catch(() => undefined);
+    if (broker.exitCode === null && broker.signalCode === null) {
+      broker.kill("SIGTERM");
+      await once(broker, "exit").catch(() => undefined);
+    }
+  };
   try {
     await waitForBrokerReady(broker);
-    const planner = new IntercomClient();
-    const orchestrator = new IntercomClient();
 
     await planner.connect({
       name: "planner",
@@ -544,23 +563,9 @@ async function setupClients(brokerPreload?: string) {
       lastActivity: Date.now(),
     });
 
-    return {
-      planner,
-      orchestrator,
-      cleanup: async () => {
-        await planner.disconnect().catch(() => undefined);
-        await orchestrator.disconnect().catch(() => undefined);
-        if (broker.exitCode === null && broker.signalCode === null) {
-          broker.kill("SIGTERM");
-          await once(broker, "exit").catch(() => undefined);
-        }
-      },
-    };
+    return { planner, orchestrator, cleanup };
   } catch (error) {
-    if (broker.exitCode === null && broker.signalCode === null) {
-      broker.kill("SIGTERM");
-      await once(broker, "exit").catch(() => undefined);
-    }
+    await cleanup();
     throw error;
   }
 }
@@ -1186,34 +1191,29 @@ for (const [event, wait] of [
   });
 }
 
-test("broker rejects malformed exact target fields instead of falling back to name routing", { concurrency: false }, async () => {
+test("broker rejects malformed exact target fields instead of falling back to name routing", { concurrency: false }, async (t) => {
   const { orchestrator, cleanup } = await setupClients();
-  const raw = await connectRawRegistered("malformed-exact-sender", "malformed-exact-sender");
+  const raw = await connectRawFixture(t, cleanup, "malformed-exact-sender", "malformed-exact-sender");
 
-  try {
-    const delivery = waitForRawFrame(raw.socket, ["delivery_failed"]);
-    raw.writeMessage(raw.socket, {
-      type: "send",
-      to: orchestrator.sessionId,
-      targetId: "",
-      targetEpoch: "",
-      message: {
-        id: "malformed-exact-target",
-        timestamp: Date.now(),
-        content: { text: "must not reach orchestrator" },
-      },
-    });
-    const result = await delivery;
-    assert.equal(result.code, "E_INVALID_TARGET");
-  } finally {
-    raw.socket.destroy();
-    await cleanup();
-  }
+  const delivery = waitForRawFrame(raw.socket, ["delivery_failed"]);
+  raw.writeMessage(raw.socket, {
+    type: "send",
+    to: orchestrator.sessionId,
+    targetId: "",
+    targetEpoch: "",
+    message: {
+      id: "malformed-exact-target",
+      timestamp: Date.now(),
+      content: { text: "must not reach orchestrator" },
+    },
+  });
+  const result = await delivery;
+  assert.equal(result.code, "E_INVALID_TARGET");
 });
 
-test("broker rejects changed message content after a rebound exact-target failure", { concurrency: false }, async () => {
+test("broker rejects changed message content after a rebound exact-target failure", { concurrency: false }, async (t) => {
   const { planner, orchestrator, cleanup } = await setupClients();
-  const raw = await connectRawRegistered("rebound-reuse-sender", "rebound-reuse-sender");
+  const raw = await connectRawFixture(t, cleanup, "rebound-reuse-sender", "rebound-reuse-sender");
   const replacement = new IntercomClient();
 
   try {
@@ -1243,9 +1243,7 @@ test("broker rejects changed message content after a rebound exact-target failur
     send("changed content");
     assert.equal((await secondDelivery).code, "E_MESSAGE_ID_REUSE");
   } finally {
-    raw.socket.destroy();
     await replacement.disconnect().catch(() => undefined);
-    await cleanup();
   }
 });
 
@@ -1644,32 +1642,27 @@ test("intercom status reports unsupported scope without registering on a feature
   });
 });
 
-test("IntercomClient settles an in-flight send and cancellation of the same message independently", { concurrency: false }, async () => {
+test("IntercomClient settles an in-flight send and cancellation of the same message independently", { concurrency: false }, async (t) => {
   const { createMessageReader } = await import("./broker/framing.ts");
   const { planner, cleanup } = await setupClients();
-  const receiver = await connectRawRegistered("send-cancel-receiver", "send-cancel-receiver", { acknowledgesReceipts: true });
+  const receiver = await connectRawFixture(t, cleanup, "send-cancel-receiver", "send-cancel-receiver", { acknowledgesReceipts: true });
   const messageId = "in-flight-send-and-cancel";
   let received = false;
   receiver.socket.on("data", createMessageReader((frame) => {
     const message = frame as BrokerMessage;
     if (message.type === "message" && message.message.id === messageId) received = true;
   }, (error) => { throw error; }));
-  try {
-    let sendResult: SendResult | undefined;
-    const send = planner.send("send-cancel-receiver", { messageId, text: "Confirm receipt after cancellation" });
-    void send.then((result) => { sendResult = result; }, () => undefined);
-    await waitForCondition(() => received, "receiver to get the message without acknowledging it");
-    const cancelResult = await planner.cancelMessage(messageId);
-    assert.equal(cancelResult.delivered, true);
+  let sendResult: SendResult | undefined;
+  const send = planner.send("send-cancel-receiver", { messageId, text: "Confirm receipt after cancellation" });
+  void send.then((result) => { sendResult = result; }, () => undefined);
+  await waitForCondition(() => received, "receiver to get the message without acknowledging it");
+  const cancelResult = await planner.cancelMessage(messageId);
+  assert.equal(cancelResult.delivered, true);
 
-    // The receiver had already taken the message and still sends receipt proof.
-    receiver.writeMessage(receiver.socket, { type: "message_receipt", receipt: { messageId, status: "receiver_received", timestamp: Date.now() } });
-    await waitForCondition(() => sendResult !== undefined, "original IntercomClient.send result");
-    assert.equal((await send).delivered, true);
-  } finally {
-    receiver.socket.destroy();
-    await cleanup();
-  }
+  // The receiver had already taken the message and still sends receipt proof.
+  receiver.writeMessage(receiver.socket, { type: "message_receipt", receipt: { messageId, status: "receiver_received", timestamp: Date.now() } });
+  await waitForCondition(() => sendResult !== undefined, "original IntercomClient.send result");
+  assert.equal((await send).delivered, true);
 });
 
 for (const scenario of ["duplicate", "late"] as const) {
@@ -1757,46 +1750,89 @@ for (const scenario of ["duplicate", "late"] as const) {
   });
 }
 
-test("broker keeps a silent local socket registered until it closes", { concurrency: false }, async () => {
+async function withHeartbeatPeers<T>(
+  run: (planner: IntercomClient, silent: Awaited<ReturnType<typeof connectRawRegistered>>) => Promise<T>,
+  connect: typeof connectRawRegistered = connectRawRegistered,
+): Promise<T> {
   const { planner, cleanup } = await withEnv("PI_INTERCOM_LIVENESS_SWEEP_MS", "50", setupClients);
-  const silent = await connectRawRegistered("silent-heartbeat", "silent-heartbeat", { livenessIntervalMs: 100 });
-  const legacy = await connectRawRegistered("no-heartbeat-promise", "no-heartbeat-promise");
-  const heartbeating = new IntercomClient();
-
+  const peers: Socket[] = [];
+  const register = async (...args: Parameters<typeof connectRawRegistered>) => {
+    const peer = await connect(...args);
+    peers.push(peer.socket);
+    return peer;
+  };
   try {
-    await withEnv("PI_INTERCOM_LIVENESS_INTERVAL_MS", "200", () => heartbeating.connect({
-      name: "heartbeating", cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now(),
-    }));
-    // Simulate an event-loop-blocked client: its socket stays open but sends no
-    // frames for six times its advertised three-interval deadline.
-    await new Promise((resolve) => setTimeout(resolve, 1800));
-    const roster = (await planner.listSessions()).map((session) => session.id);
-    assert.ok(roster.includes("silent-heartbeat"), "a blocked local client stays registered");
-    assert.ok(roster.includes(heartbeating.sessionId!), "a heartbeating client stays registered");
-    assert.ok(roster.includes("no-heartbeat-promise"), "a client that never promised a heartbeat is not dropped");
-    // The same connection can resume traffic without reconnecting/re-registering.
-    const { createMessageReader } = await import("./broker/framing.ts");
-    await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error("Resumed list timed out")), 2000);
-      const reader = createMessageReader((msg) => {
-        if (typeof msg === "object" && msg !== null && "type" in msg && msg.type === "sessions") {
-          clearTimeout(timeout);
-          silent.socket.off("data", reader);
-          resolve();
-        }
-      }, reject);
-      silent.socket.on("data", reader);
-      silent.writeMessage(silent.socket, { type: "list", requestId: "resumed-list" });
-    });
-    silent.socket.destroy();
-    await waitForNoSessionId(planner, "silent-heartbeat");
-    assert.equal((await planner.send("silent-heartbeat", { text: "for later" })).delivery, "queued");
+    const silent = await register("silent-heartbeat", "silent-heartbeat", { livenessIntervalMs: 100 });
+    await register("no-heartbeat-promise", "no-heartbeat-promise");
+    return await run(planner, silent);
   } finally {
-    await heartbeating.disconnect().catch(() => undefined);
-    silent.socket.destroy();
-    legacy.socket.destroy();
+    for (const socket of peers) socket.destroy();
     await cleanup();
   }
+}
+
+test("two failed raw registrations leave no peer or broker behind (CR-23)", { concurrency: false }, async () => {
+  const pidPath = path.join(fixtureAgentDir, "intercom", "broker.pid");
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let first: Awaited<ReturnType<typeof connectRawRegistered>> | undefined;
+    let brokerPid: number | undefined;
+    try {
+      await assert.rejects(withHeartbeatPeers(async () => assert.fail("registration unexpectedly succeeded"), async (id, name, overrides) => {
+        if (first) return connectRawRegistered(id, name, { livenessIntervalMs: "invalid" });
+        brokerPid = Number(readFileSync(pidPath, "utf8"));
+        first = await connectRawRegistered(id, name, overrides);
+        return first;
+      }));
+      assert.ok(brokerPid && first);
+      assert.deepEqual({ socketClosed: first.socket.destroyed, pidFilePresent: existsSync(pidPath) }, {
+        socketClosed: true, pidFilePresent: false,
+      });
+      assert.throws(() => process.kill(brokerPid!, 0), { code: "ESRCH" });
+    } finally {
+      first?.socket.destroy();
+      if (brokerPid && existsSync(pidPath)) {
+        process.kill(brokerPid, "SIGTERM");
+        await waitForCondition(() => !existsSync(pidPath), "failed fixture broker to exit");
+      }
+    }
+  }
+});
+
+test("broker keeps a silent local socket registered until it closes", { concurrency: false }, async () => {
+  const heartbeating = new IntercomClient();
+  await withHeartbeatPeers(async (planner, silent) => {
+    try {
+      await withEnv("PI_INTERCOM_LIVENESS_INTERVAL_MS", "200", () => heartbeating.connect({
+        name: "heartbeating", cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now(),
+      }));
+      // Simulate an event-loop-blocked client: its socket stays open but sends no
+      // frames for six times its advertised three-interval deadline.
+      await new Promise((resolve) => setTimeout(resolve, 1800));
+      const roster = (await planner.listSessions()).map((session) => session.id);
+      assert.ok(roster.includes("silent-heartbeat"), "a blocked local client stays registered");
+      assert.ok(roster.includes(heartbeating.sessionId!), "a heartbeating client stays registered");
+      assert.ok(roster.includes("no-heartbeat-promise"), "a client that never promised a heartbeat is not dropped");
+      // The same connection can resume traffic without reconnecting/re-registering.
+      const { createMessageReader } = await import("./broker/framing.ts");
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("Resumed list timed out")), 2000);
+        const reader = createMessageReader((msg) => {
+          if (typeof msg === "object" && msg !== null && "type" in msg && msg.type === "sessions") {
+            clearTimeout(timeout);
+            silent.socket.off("data", reader);
+            resolve();
+          }
+        }, reject);
+        silent.socket.on("data", reader);
+        silent.writeMessage(silent.socket, { type: "list", requestId: "resumed-list" });
+      });
+      silent.socket.destroy();
+      await waitForNoSessionId(planner, "silent-heartbeat");
+      assert.equal((await planner.send("silent-heartbeat", { text: "for later" })).delivery, "queued");
+    } finally {
+      await heartbeating.disconnect().catch(() => undefined);
+    }
+  });
 });
 
 test("broker removes a local client killed without disconnecting and queues its mail", { concurrency: false }, async () => {
@@ -2449,21 +2485,16 @@ test("broker omits tmux pane id for sessions outside tmux", { concurrency: false
   }
 });
 
-test("broker owns local trust metadata instead of trusting registration payloads", { concurrency: false }, async () => {
+test("broker owns local trust metadata instead of trusting registration payloads", { concurrency: false }, async (t) => {
   const { planner, cleanup } = await setupClients();
-  const raw = await connectRawRegistered("trust-metadata-worker-id", "trust-metadata-worker", {
+  const raw = await connectRawFixture(t, cleanup, "trust-metadata-worker-id", "trust-metadata-worker", {
     peerUid: 0,
     trustedLocal: false,
   });
 
-  try {
-    const session = await waitForSessionId(planner, "trust-metadata-worker-id");
-    assert.equal(session.trustedLocal, process.platform !== "win32");
-    assert.equal(session.peerUid, undefined);
-  } finally {
-    raw.socket.destroy();
-    await cleanup();
-  }
+  const session = await waitForSessionId(planner, "trust-metadata-worker-id");
+  assert.equal(session.trustedLocal, process.platform !== "win32");
+  assert.equal(session.peerUid, undefined);
 });
 
 test("broker rejects unknown replyTo values instead of delivering forged replies", { concurrency: false }, async () => {
@@ -2540,21 +2571,16 @@ test("broker delivers a reply to an ask that is no longer open as a plain messag
   }
 });
 
-test("broker disconnects a connection that exceeds the local rate limit", { concurrency: false }, async () => {
+test("broker disconnects a connection that exceeds the local rate limit", { concurrency: false }, async (t) => {
   const { cleanup } = await setupClients();
-  const raw = await connectRawRegistered("rate-limit-worker-id", "rate-limit-worker");
+  const raw = await connectRawFixture(t, cleanup, "rate-limit-worker-id", "rate-limit-worker");
 
-  try {
-    const closed = waitForRawClose(raw.socket);
-    for (let i = 0; i < 300; i += 1) {
-      raw.writeMessage(raw.socket, { type: "list", requestId: `flood-${i}` });
-    }
-    await closed;
-    assert.equal(raw.socket.destroyed, true);
-  } finally {
-    raw.socket.destroy();
-    await cleanup();
+  const closed = waitForRawClose(raw.socket);
+  for (let i = 0; i < 300; i += 1) {
+    raw.writeMessage(raw.socket, { type: "list", requestId: `flood-${i}` });
   }
+  await closed;
+  assert.equal(raw.socket.destroyed, true);
 });
 
 test("broker idle raw connections cannot block legitimate registration", { concurrency: false }, async () => {
@@ -2885,22 +2911,17 @@ for (const status of ["receiver_received", "expired"] as const) {
   });
 }
 
-test("broker contains an oversized presence broadcast without poisoning list or disconnecting peers", { concurrency: false }, async () => {
+test("broker contains an oversized presence broadcast without poisoning list or disconnecting peers", { concurrency: false }, async (t) => {
   const { planner, orchestrator, cleanup } = await setupClients();
-  const raw = await connectRawRegistered("large-presence", "large-presence");
-  try {
-    const status = "x".repeat(MAX_FRAME_BYTES - Buffer.byteLength(JSON.stringify({ type: "presence", status: "" })));
-    const presence = once(planner, "presence_update", { signal: AbortSignal.timeout(1000) }) as Promise<[SessionInfo]>;
-    raw.writeMessage(raw.socket, { type: "presence", status });
-    raw.writeMessage(raw.socket, { type: "presence", status: "normal" });
-    assert.equal((await presence)[0].status, "normal");
-    assert.equal((await waitForSessionId(orchestrator, "large-presence")).status, "normal");
-    assert.equal(planner.isConnected(), true);
-    assert.equal(orchestrator.isConnected(), true);
-  } finally {
-    raw.socket.destroy();
-    await cleanup();
-  }
+  const raw = await connectRawFixture(t, cleanup, "large-presence", "large-presence");
+  const status = "x".repeat(MAX_FRAME_BYTES - Buffer.byteLength(JSON.stringify({ type: "presence", status: "" })));
+  const presence = once(planner, "presence_update", { signal: AbortSignal.timeout(1000) }) as Promise<[SessionInfo]>;
+  raw.writeMessage(raw.socket, { type: "presence", status });
+  raw.writeMessage(raw.socket, { type: "presence", status: "normal" });
+  assert.equal((await presence)[0].status, "normal");
+  assert.equal((await waitForSessionId(orchestrator, "large-presence")).status, "normal");
+  assert.equal(planner.isConnected(), true);
+  assert.equal(orchestrator.isConnected(), true);
 });
 
 for (const [type, fields] of [
@@ -2965,11 +2986,11 @@ test("broker returns an oversized list error without disconnecting clients", { c
   }
 });
 
-test("broker keeps the requester connected when an exact-limit list request cannot echo its ID", { concurrency: false }, async () => {
+test("broker keeps the requester connected when an exact-limit list request cannot echo its ID", { concurrency: false }, async (t) => {
   const { planner, orchestrator, cleanup } = await setupClients();
   const { createMessageReader } = await import("./broker/framing.ts");
   const status = "x".repeat(550_000);
-  const raw = await connectRawRegistered("large-list-request", "large-list-request", { status });
+  const raw = await connectRawFixture(t, cleanup, "large-list-request", "large-list-request", { status });
   const responses: BrokerMessage[] = [];
   raw.socket.on("data", createMessageReader((value) => {
     const frame = value as BrokerMessage;
@@ -2980,38 +3001,33 @@ test("broker keeps the requester connected when an exact-limit list request cann
     await waitForCondition(() => responses.length > 0 || raw.socket.destroyed, "raw list response");
     return responses.shift() ?? null;
   }
-  try {
-    const plannerUpdate = once(orchestrator, "presence_update");
-    planner.updatePresence({ status });
-    await plannerUpdate;
-    const overflow = await list("overflow");
-    assert.equal(overflow?.type, "sessions");
-    assert.equal(overflow.requestId, "overflow");
-    assert.deepEqual(overflow.sessions, []);
-    assert.equal(typeof overflow.error, "string");
+  const plannerUpdate = once(orchestrator, "presence_update");
+  planner.updatePresence({ status });
+  await plannerUpdate;
+  const overflow = await list("overflow");
+  assert.equal(overflow?.type, "sessions");
+  assert.equal(overflow.requestId, "overflow");
+  assert.deepEqual(overflow.sessions, []);
+  assert.equal(typeof overflow.error, "string");
 
-    const requestId = "x".repeat(MAX_FRAME_BYTES - Buffer.byteLength(JSON.stringify({ type: "list", requestId: "" })));
-    assert.equal(Buffer.byteLength(JSON.stringify({ type: "list", requestId })), MAX_FRAME_BYTES);
-    const fallback = await list(requestId);
-    assert.equal(fallback?.type, "error");
-    assert.equal(fallback.code, "E_SESSION_LIST_TOO_LARGE");
+  const requestId = "x".repeat(MAX_FRAME_BYTES - Buffer.byteLength(JSON.stringify({ type: "list", requestId: "" })));
+  assert.equal(Buffer.byteLength(JSON.stringify({ type: "list", requestId })), MAX_FRAME_BYTES);
+  const fallback = await list(requestId);
+  assert.equal(fallback?.type, "error");
+  assert.equal(fallback.code, "E_SESSION_LIST_TOO_LARGE");
 
-    const plannerRecovered = once(orchestrator, "presence_update");
-    planner.updatePresence({ status: "normal" });
-    await plannerRecovered;
-    const recovered = await list("recovered");
-    assert.equal(recovered?.type, "sessions");
-    assert.equal(recovered.requestId, "recovered");
-    assert.ok(recovered.sessions.some(({ id }) => id === "large-list-request"));
-  } finally {
-    raw.socket.destroy();
-    await cleanup();
-  }
+  const plannerRecovered = once(orchestrator, "presence_update");
+  planner.updatePresence({ status: "normal" });
+  await plannerRecovered;
+  const recovered = await list("recovered");
+  assert.equal(recovered?.type, "sessions");
+  assert.equal(recovered.requestId, "recovered");
+  assert.ok(recovered.sessions.some(({ id }) => id === "large-list-request"));
 });
 
-test("old stable-ID socket cannot mutate the replacement session", { concurrency: false }, async () => {
+test("old stable-ID socket cannot mutate the replacement session", { concurrency: false }, async (t) => {
   const { planner, cleanup } = await setupClients();
-  const first = await connectRawRegistered("replaceable-session-id", "replaceable-worker-old");
+  const first = await connectRawFixture(t, cleanup, "replaceable-session-id", "replaceable-worker-old");
   const replacement = new IntercomClient();
 
   try {
@@ -3036,15 +3052,13 @@ test("old stable-ID socket cannot mutate the replacement session", { concurrency
     const [, message] = await received;
     assert.equal(message.content.text, "still there");
   } finally {
-    first.socket.destroy();
     await replacement.disconnect().catch(() => undefined);
-    await cleanup();
   }
 });
 
-test("stable-ID replacement preserves old ask edges and ignores stale cancels", { concurrency: false }, async () => {
+test("stable-ID replacement preserves old ask edges and ignores stale cancels", { concurrency: false }, async (t) => {
   const { orchestrator, cleanup } = await setupClients();
-  const first = await connectRawRegistered("replaceable-asker-id", "replaceable-asker-old");
+  const first = await connectRawFixture(t, cleanup, "replaceable-asker-id", "replaceable-asker-old");
   const replacement = new IntercomClient();
 
   try {
@@ -3099,9 +3113,7 @@ test("stable-ID replacement preserves old ask edges and ignores stale cancels", 
     assert.equal(reverseWhileReplacementWaits.delivered, false);
     assert.match(reverseWhileReplacementWaits.reason ?? "", /Mutual ask refused/);
   } finally {
-    first.socket.destroy();
     await replacement.disconnect().catch(() => undefined);
-    await cleanup();
   }
 });
 
@@ -8517,12 +8529,12 @@ test("a detach confirmation cannot inject work from the previous pool (PR5-CR-10
 });
 
 for (const action of ["cancel", "supersede"] as const) {
-  test(`broker ${action} suppresses an ask while the receiver waits for detach`, { concurrency: false }, async () => {
+  test(`broker ${action} suppresses an ask while the receiver waits for detach`, { concurrency: false }, async (t) => {
     await withIntercomConfig({ busyDelivery: "human-first" }, async () => {
       const { default: piIntercomExtension } = await import("./index.ts");
       const { createMessageReader } = await import("./broker/framing.ts");
       const { planner, cleanup } = await withEnv("PI_INTERCOM_RECEIPT_TIMEOUT_MS", "1500", setupClients);
-      const child = await connectRawRegistered("subagent-review-worker-run-42-1", "pending-detach-child");
+      const child = await connectRawFixture(t, cleanup, "subagent-review-worker-run-42-1", "pending-detach-child");
       let idle = true;
       const harness = createExtensionHarness("pending-detach-parent", { hasUI: true, isIdle: () => idle });
       const fake = fakeForegroundDetach(harness, undefined);
@@ -8582,8 +8594,6 @@ for (const action of ["cancel", "supersede"] as const) {
         });
       } finally {
         await harness.emitLifecycle("session_shutdown");
-        child.socket.destroy();
-        await cleanup();
       }
     });
   });
