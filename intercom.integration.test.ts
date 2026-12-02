@@ -1788,6 +1788,45 @@ test("broker refuses an ask it cannot persist without delivering it or disconnec
   }
 });
 
+for (const status of ["receiver_received", "expired"] as const) {
+  test(`broker forwards near-limit ${status} receipts without disconnecting either peer`, { concurrency: false }, async () => {
+    const { planner, cleanup } = await setupClients();
+    const receiver = new IntercomClient();
+    const received: Message[] = [];
+    receiver.on("message", (_from, message) => received.push(message));
+    try {
+      await receiver.connect({ name: "large-receipt", cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now(), acknowledgesReceipts: true });
+      const messageId = `large-receipt-${status}`;
+      const sent = planner.send(receiver.sessionId!, { messageId, text: "Requires a receipt" });
+      void sent.catch(() => undefined);
+      await waitForReplyMessage(received, messageId);
+      const receipt = { messageId, status, timestamp: Date.now(), detail: "" };
+      receipt.detail = "x".repeat(MAX_FRAME_BYTES - Buffer.byteLength(JSON.stringify({ type: "message_receipt", receipt })));
+      assert.equal(Buffer.byteLength(JSON.stringify({ type: "message_receipt", receipt })), MAX_FRAME_BYTES);
+      const controller = new AbortController();
+      const forwarded = once(planner, "message_receipt", { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(1000)]) });
+      void forwarded.catch(() => undefined);
+      try {
+        receiver.sendMessageReceipt(receipt);
+        assert.equal(await receiver.listSessions({ timeoutMs: 1000 }).then(() => true, () => false), true);
+        const result = await sent;
+        assert.equal(result.delivered, status === "receiver_received");
+        assert.equal(result.code, status === "expired" ? "E_RECEIVER_REFUSED" : undefined);
+        const [from, observed] = await forwarded;
+        assert.equal(from.id, receiver.sessionId);
+        assert.equal(observed.messageId, messageId);
+        assert.equal(observed.status, status);
+      } finally {
+        controller.abort();
+      }
+      assert.equal((await receiver.send(planner.sessionId!, { text: "Still connected after sending a receipt" })).delivered, true);
+    } finally {
+      await receiver.disconnect();
+      await cleanup();
+    }
+  });
+}
+
 test("broker contains an oversized presence broadcast without poisoning list or disconnecting peers", { concurrency: false }, async () => {
   const { planner, orchestrator, cleanup } = await setupClients();
   const raw = await connectRawRegistered("large-presence", "large-presence");

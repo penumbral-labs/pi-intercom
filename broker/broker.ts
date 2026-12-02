@@ -947,21 +947,35 @@ class IntercomBroker {
           throw new Error("Invalid message_receipt message");
         }
         this.pruneMessageReceiptRoutes();
-        const route = this.messageReceiptRoutes.get(clientMessage.receipt.messageId);
+        const { receipt } = clientMessage;
+        const route = this.messageReceiptRoutes.get(receipt.messageId);
         const receiver = this.sessions.get(currentKey);
-        const sender = route ? this.sessions.get(route.from) : undefined;
-        if (route?.to === currentKey && receiver?.socket === socket && RECEIPT_PROOF_STATUSES.has(clientMessage.receipt.status)) {
-          this.confirmPendingReceipt(this.deliveryRecordKey(route.from, clientMessage.receipt.messageId), socket);
-        } else if (route?.to === currentKey && receiver?.socket === socket && clientMessage.receipt.status === "expired") {
-          this.rejectPendingReceipt(this.deliveryRecordKey(route.from, clientMessage.receipt.messageId), socket, clientMessage.receipt.detail ?? "Receiver refused the message");
+        if (route?.to !== currentKey || receiver?.socket !== socket) break;
+        const sender = this.sessions.get(route.from);
+        const { detail, ...receiptWithoutDetail } = receipt;
+        let forwardedDetail = detail;
+        let frame: Buffer | undefined;
+        try {
+          frame = encodeFrame({ type: "message_receipt", from: receiver.info, receipt });
+        } catch (error) {
+          if (!(error instanceof IntercomFrameTooLargeError)) throw error;
+          forwardedDetail = undefined;
+          if (detail !== undefined) {
+            try {
+              frame = encodeFrame({ type: "message_receipt", from: receiver.info, receipt: receiptWithoutDetail });
+            } catch (fallbackError) {
+              // Diagnostic forwarding must not prevent the receipt from settling delivery.
+              if (!(fallbackError instanceof IntercomFrameTooLargeError)) throw fallbackError;
+            }
+          }
         }
-        if (route?.to === currentKey && receiver?.socket === socket && sender) {
-          writeMessage(sender.socket, {
-            type: "message_receipt",
-            from: receiver.info,
-            receipt: clientMessage.receipt,
-          });
+        const deliveryKey = this.deliveryRecordKey(route.from, receipt.messageId);
+        if (RECEIPT_PROOF_STATUSES.has(receipt.status)) {
+          this.confirmPendingReceipt(deliveryKey, socket);
+        } else if (receipt.status === "expired") {
+          this.rejectPendingReceipt(deliveryKey, socket, forwardedDetail ?? "Receiver refused the message");
         }
+        if (sender && frame) writeFrame(sender.socket, frame);
         break;
       }
 
