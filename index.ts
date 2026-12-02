@@ -46,6 +46,7 @@ const INTERCOM_TOOL_NAME = "intercom";
 const SUBAGENT_CONTROL_INTERCOM_EVENT = "subagent:control-intercom";
 const SUBAGENT_RESULT_INTERCOM_EVENT = "subagent:result-intercom";
 const SUBAGENT_RESULT_INTERCOM_DELIVERY_EVENT = "subagent:result-intercom-delivery";
+const STALE_ASKS_MAX_ENTRIES = 256;
 const INBOUND_MESSAGE_DEDUPE_MAX = 1000;
 const INBOUND_MESSAGE_DEDUPE_RETENTION_MS = 60 * 60 * 1000;
 const DEFAULT_UNNAMED_SESSION_ALIAS_PREFIX = "subagent-chat";
@@ -829,6 +830,15 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     const receipt = latestOutboundReceipts.get(messageId);
     return receipt ? receipt.status : fallback;
   }
+  // A reply to an abandoned waiter must not start a new turn, even if the broker demotes it.
+  const staleAsks = new Set<string>();
+  function recordStaleAsk(messageId: string): void {
+    staleAsks.add(messageId);
+    if (staleAsks.size > STALE_ASKS_MAX_ENTRIES) {
+      const oldest = staleAsks.values().next();
+      if (!oldest.done) staleAsks.delete(oldest.value);
+    }
+  }
   let replyWaiter: {
     from: string;
     replyTo: string;
@@ -844,6 +854,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     }
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
+        recordStaleAsk(replyTo);
         const timeoutDescription = askTimeoutMs % 60000 === 0 ? `${askTimeoutMs / 60000} minutes` : `${askTimeoutMs}ms`;
         rejectReplyWaiter(new Error(`No reply from "${from}" for message ${replyTo} within ${timeoutDescription}. Last known delivery state: ${getDeliveryState()}. This waiter timeout is not cancellation; the delivered message may still be queued or actionable in the recipient session.`));
       }, askTimeoutMs);
@@ -855,6 +866,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         }
       };
       const onAbort = () => {
+        recordStaleAsk(replyTo);
         cancelOnAbort?.();
         cleanup();
         reject(new Error("Cancelled"));
@@ -1487,6 +1499,11 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     const matchesReplyWaiter = replyWaiter !== null
       && ((from.name || from.id).toLowerCase() === replyWaiter.from.toLowerCase() || from.id === replyWaiter.from)
       && message.replyTo === replyWaiter.replyTo;
+    const answeredAsk = message.replyTo ?? message.lateReplyTo;
+    if (!matchesReplyWaiter && answeredAsk && staleAsks.has(answeredAsk)) {
+      emitMessageReceipt(message.id, "acknowledged", "stale reply suppressed");
+      return;
+    }
     const seenAt = seenInboundMessages.get(`${from.id}\0${message.id}`);
     const alreadyAccepted = seenAt !== undefined && Date.now() - seenAt <= INBOUND_MESSAGE_DEDUPE_RETENTION_MS;
     // Refuse before any proof receipt, so the sender hears "not delivered" instead of "delivered".

@@ -4816,11 +4816,17 @@ test("child supervisor tool clears reply waiter when cancelled", { concurrency: 
       const controller = new AbortController();
       const cancelledMessage = once(orchestrator, "message") as Promise<[SessionInfo, Message]>;
       const cancelledResultPromise = supervisorTool.execute("ask-cancelled", { reason: "need_decision", message: "Should I continue?" }, controller.signal, undefined, harness.ctx);
-      await cancelledMessage;
+      const [worker, cancelledAsk] = await cancelledMessage;
       controller.abort();
       const cancelledResult = await cancelledResultPromise;
       assert.equal(cancelledResult.details?.error, true);
       assert.match(cancelledResult.content[0]?.text ?? "", /Cancelled/);
+
+      const answer = await orchestrator.send(worker.id, { text: "Obsolete decision.", replyTo: cancelledAsk.id });
+      assert.equal(answer.demoted, "late_reply");
+      assert.equal(answer.delivered, true);
+      assert.deepEqual(harness.sentMessages, []);
+      assert.deepEqual(harness.userMessages, []);
 
       const nextMessage = once(orchestrator, "message") as Promise<[SessionInfo, Message]>;
       const nextResultPromise = supervisorTool.execute("ask-next", { reason: "need_decision", message: "Can I ask again?" }, new AbortController().signal, undefined, harness.ctx);
@@ -4956,14 +4962,12 @@ test("a late reply is labelled in the asker's inbound message metadata", { concu
     await harness.emitLifecycle("session_start");
     const intercomTool = harness.tools.find((tool) => tool.name === "intercom")!;
     const askReceived = once(planner, "message") as Promise<[SessionInfo, Message]>;
-    const controller = new AbortController();
-    const askResult = intercomTool.execute("late-ask", { action: "ask", to: "planner", message: "Question?" }, controller.signal, undefined, harness.ctx);
+    const askResult = intercomTool.execute("late-ask", { action: "ask", to: "planner", message: "Question?" }, new AbortController().signal, undefined, harness.ctx);
     const [asker, askMessage] = await askReceived;
-    controller.abort();
-    await askResult;
-    await planner.listSessions();
+    assert.equal((await planner.send(asker.id, { text: "Answer.", replyTo: askMessage.id })).delivered, true);
+    assert.notEqual((await askResult).details?.error, true);
 
-    assert.equal((await planner.send(asker.id, { messageId: "late-answer", text: "Answer.", replyTo: askMessage.id })).demoted, "late_reply");
+    assert.equal((await planner.send(asker.id, { messageId: "late-answer", text: "Additional context.", replyTo: askMessage.id })).demoted, "late_reply");
     await waitForCondition(() => harness.sentMessages.some((entry) => entry.message.content?.includes(`late reply to ${askMessage.id}`)), "late reply label");
   } finally {
     await harness.emitLifecycle("session_shutdown");
