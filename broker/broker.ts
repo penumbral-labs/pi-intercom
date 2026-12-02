@@ -735,7 +735,13 @@ class IntercomBroker {
               writeMessage(socket, { type: "sessions", requestId, sessions: resolvedSessions });
             } catch (error) {
               if (!(error instanceof IntercomFrameTooLargeError)) throw error;
-              writeMessage(socket, { type: "sessions", requestId, sessions: [], error: SESSION_LIST_TOO_LARGE_REASON, code: SESSION_LIST_TOO_LARGE_CODE });
+              try {
+                writeMessage(socket, { type: "sessions", requestId, sessions: [], error: SESSION_LIST_TOO_LARGE_REASON, code: SESSION_LIST_TOO_LARGE_CODE });
+              } catch (fallbackError) {
+                if (!(fallbackError instanceof IntercomFrameTooLargeError)) throw fallbackError;
+                // A legal inbound request ID can itself be too large to echo.
+                writeMessage(socket, { type: "error", error: SESSION_LIST_TOO_LARGE_REASON, code: SESSION_LIST_TOO_LARGE_CODE });
+              }
             }
           })
           .catch((error) => socket.destroy(error instanceof Error ? error : new Error(String(error))));

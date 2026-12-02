@@ -1866,6 +1866,50 @@ test("broker returns an oversized list error without disconnecting clients", { c
   }
 });
 
+test("broker keeps the requester connected when an exact-limit list request cannot echo its ID", { concurrency: false }, async () => {
+  const { planner, orchestrator, cleanup } = await setupClients();
+  const { createMessageReader } = await import("./broker/framing.ts");
+  const status = "x".repeat(550_000);
+  const raw = await connectRawRegistered("large-list-request", "large-list-request", { status });
+  const responses: BrokerMessage[] = [];
+  raw.socket.on("data", createMessageReader((value) => {
+    const frame = value as BrokerMessage;
+    if (frame.type === "sessions" || frame.type === "error") responses.push(frame);
+  }, (error) => { throw error; }));
+  async function list(requestId: string) {
+    raw.writeMessage(raw.socket, { type: "list", requestId });
+    await waitForCondition(() => responses.length > 0 || raw.socket.destroyed, "raw list response");
+    return responses.shift() ?? null;
+  }
+  try {
+    const plannerUpdate = once(orchestrator, "presence_update");
+    planner.updatePresence({ status });
+    await plannerUpdate;
+    const overflow = await list("overflow");
+    assert.equal(overflow?.type, "sessions");
+    assert.equal(overflow.requestId, "overflow");
+    assert.deepEqual(overflow.sessions, []);
+    assert.equal(typeof overflow.error, "string");
+
+    const requestId = "x".repeat(MAX_FRAME_BYTES - Buffer.byteLength(JSON.stringify({ type: "list", requestId: "" })));
+    assert.equal(Buffer.byteLength(JSON.stringify({ type: "list", requestId })), MAX_FRAME_BYTES);
+    const fallback = await list(requestId);
+    assert.equal(fallback?.type, "error");
+    assert.equal(fallback.code, "E_SESSION_LIST_TOO_LARGE");
+
+    const plannerRecovered = once(orchestrator, "presence_update");
+    planner.updatePresence({ status: "normal" });
+    await plannerRecovered;
+    const recovered = await list("recovered");
+    assert.equal(recovered?.type, "sessions");
+    assert.equal(recovered.requestId, "recovered");
+    assert.ok(recovered.sessions.some(({ id }) => id === "large-list-request"));
+  } finally {
+    raw.socket.destroy();
+    await cleanup();
+  }
+});
+
 test("old stable-ID socket cannot mutate the replacement session", { concurrency: false }, async () => {
   const { planner, cleanup } = await setupClients();
   const first = await connectRawRegistered("replaceable-session-id", "replaceable-worker-old");
