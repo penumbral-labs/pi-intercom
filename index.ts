@@ -2551,7 +2551,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
   // For launchers that export both, a channel directory alone doesn't establish native ownership.
   const nativeSupervisorChannelAvailable = Boolean(process.env[SUBAGENT_SUPERVISOR_CHANNEL_DIR_ENV]?.trim()
     && process.env[SUBAGENT_ORCHESTRATOR_SESSION_ID_ENV]?.trim()
-    && childOrchestratorMetadata && Number.isSafeInteger(Number(childOrchestratorMetadata.index)));
+    && childOrchestratorMetadata && /^\d+$/.test(childOrchestratorMetadata.index)
+    && Number.isSafeInteger(Number(childOrchestratorMetadata.index)));
   if (childOrchestratorMetadata && !nativeSupervisorChannelAvailable) {
     pi.registerTool(defineTool({
       name: "contact_supervisor",

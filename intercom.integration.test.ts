@@ -4189,6 +4189,20 @@ test("partial native supervisor metadata leaves the legacy supervisor tool avail
   });
 });
 
+for (const index of ["not-a-number", "-1", "1.0", "1e0", "+1", "0x1", "9007199254740992"]) {
+  test(`malformed native supervisor index ${index} does not mask the fallback tool`, async () => {
+    const { default: piIntercomExtension } = await import("./index.ts");
+    await withChildOrchestratorEnv({
+      orchestratorTarget: "orchestrator", orchestratorSessionId: "supervisor-id", runId: "legacy-run", agent: "worker", index,
+      supervisorChannelDir: path.join(sharedHomeDir, "native-supervisor-channel"),
+    }, () => {
+      const harness = createExtensionHarness();
+      piIntercomExtension(harness.pi as never);
+      assert.deepEqual(harness.tools.map((tool) => tool.name), ["contact_supervisor", "intercom"]);
+    });
+  });
+}
+
 test("child supervisor tool resolves target and includes run metadata", { concurrency: false }, async () => {
   const { default: piIntercomExtension } = await import("./index.ts");
   const { orchestrator, cleanup } = await setupClients();
