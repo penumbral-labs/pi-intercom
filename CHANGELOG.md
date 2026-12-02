@@ -11,6 +11,7 @@ All notable changes to the `pi-intercom` extension will be documented in this fi
 - Save an ask's reply route before delivering the question. If saving fails, refuse the ask without sending it or disconnecting either peer.
 - When a receiver confirms it dropped an ask before taking delivery, report cancellation or supersession immediately instead of an unknown, retryable timeout.
 - Refuse duplicate in-flight cancellations and keep late cancel responses from being mistaken for send results.
+- On restart, remove temporary ask files left by a broker crash without touching saved asks or unrelated files.
 - Enforce the frame size limit on output; refuse oversized broker-wrapped messages without disconnecting peers or leaving an open ask. Contain oversized presence and list responses, and omit oversized receipt diagnostics without changing delivery outcomes.
 - Disambiguate Windows named pipes across agent directories and reject ask timeouts above Node's maximum timer delay.
 

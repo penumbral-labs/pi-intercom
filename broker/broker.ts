@@ -32,6 +32,7 @@ const LISTEN_TARGET = getBrokerListenTarget();
 const PID_PATH = join(INTERCOM_DIR, "broker.pid");
 const PORT_PATH = getBrokerPortFilePath(INTERCOM_DIR);
 const PENDING_ASKS_DIR = join(INTERCOM_DIR, "pending-asks");
+const PENDING_ASK_TEMP_NAME = /^\.tmp\.[1-9]\d*\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const BROKER_STATE_ID = randomUUID();
 const MAX_SESSIONS = 128;
 const MAX_PENDING_ASK_EDGES_PER_SESSION = 16;
@@ -275,8 +276,7 @@ class IntercomBroker {
 
   constructor() {
     ensureIntercomRuntimeDir(INTERCOM_DIR);
-    ensurePendingAskRecordDir();
-    this.prunePendingAskRecords();
+    this.prunePendingAskRecords({ removeOrphanedTemps: true });
     this.extensionStateManager = new ExtensionStateManager(INTERCOM_DIR);
     if (typeof LISTEN_TARGET === "string" && process.platform !== "win32") {
       try {
@@ -1539,7 +1539,7 @@ class IntercomBroker {
   }
 
   private pruneAskEdges(now = Date.now()): void {
-    this.prunePendingAskRecords(now);
+    this.prunePendingAskRecords({ now });
     for (const [messageId, edge] of this.askEdges) {
       if (now - edge.createdAt > this.askTimeoutMs) {
         this.deleteAskEdge(messageId);
@@ -1587,13 +1587,15 @@ class IntercomBroker {
     }
   }
 
-  private prunePendingAskRecords(now = Date.now()): void {
+  private prunePendingAskRecords({ now = Date.now(), removeOrphanedTemps = false }: { now?: number; removeOrphanedTemps?: boolean } = {}): void {
     ensurePendingAskRecordDir();
     for (const entry of readdirSync(PENDING_ASKS_DIR, { withFileTypes: true })) {
-      if (!entry.isFile() || !entry.name.endsWith(".json")) {
+      if (!entry.isFile()) continue;
+      const filePath = join(PENDING_ASKS_DIR, entry.name);
+      if (!entry.name.endsWith(".json")) {
+        if (removeOrphanedTemps && PENDING_ASK_TEMP_NAME.test(entry.name)) rmSync(filePath, { force: true });
         continue;
       }
-      const filePath = join(PENDING_ASKS_DIR, entry.name);
       let parsed: unknown;
       try {
         parsed = JSON.parse(readFileSync(filePath, "utf-8"));

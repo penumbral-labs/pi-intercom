@@ -4906,6 +4906,42 @@ test("broker writes a local pending ask record for delivered blocking asks", { c
   }
 });
 
+test("broker removes only orphaned pending ask temp files on restart", { concurrency: false }, async () => {
+  const validId = "restart-saved-ask";
+  const tempId = "restart-staged-ask";
+  const validPath = pendingAskRecordPath(validId);
+  const askDir = path.dirname(validPath);
+  const tempPath = path.join(askDir, ".tmp.12345.12345678-1234-4abc-8def-0123456789ab");
+  const unrelatedPath = path.join(askDir, ".tmp.12345.unrelated");
+  const seedRecord = (askId: string) => ({
+    askId, messageId: askId, asker: { sessionId: "before-asker", name: null },
+    target: { sessionId: "before-target", name: null }, question: "Persisted question",
+    createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+  });
+  const valid = seedRecord(validId);
+  const unrelated = "Not an ask record";
+  mkdirSync(askDir, { recursive: true });
+  writeFileSync(validPath, JSON.stringify(valid), { mode: 0o600 });
+  writeFileSync(tempPath, JSON.stringify(seedRecord(tempId)), { mode: 0o600 });
+  writeFileSync(unrelatedPath, unrelated);
+
+  let broker: Awaited<ReturnType<typeof setupClients>> | undefined;
+  try {
+    broker = await setupClients();
+    assert.deepEqual(readPendingAskRecord(validId), valid);
+    assert.equal(readFileSync(unrelatedPath, "utf-8"), unrelated);
+    assert.equal(existsSync(tempPath), false, "the orphan must be removed at startup");
+    assert.equal(existsSync(pendingAskRecordPath(tempId)), false, "the staged record must not be published");
+    const outcome = await broker.planner.send(broker.orchestrator.sessionId!, {
+      messageId: tempId, text: "This is a fresh ask", expectsReply: true,
+    });
+    assert.equal(outcome.delivered, true);
+  } finally {
+    await broker?.cleanup();
+    for (const file of [validPath, tempPath, unrelatedPath, pendingAskRecordPath(tempId)]) rmSync(file, { force: true });
+  }
+});
+
 test("broker removes a pending ask record after a delivered reply", { concurrency: false }, async () => {
   const { planner, orchestrator, cleanup } = await setupClients();
   const askId = "pending-record-replied-ask";
