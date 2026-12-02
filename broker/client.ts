@@ -3,7 +3,7 @@ import net from "net";
 import { randomUUID } from "crypto";
 import { writeMessage, createMessageReader } from "./framing.ts";
 import { getBrokerConnectTarget, type BrokerConnectTarget } from "./paths.ts";
-import { isMessage, isMessageControl, isMessageReceipt, isSessionInfo } from "./protocol.ts";
+import { isBrokerHealthOkMessage, isMessage, isMessageControl, isMessageReceipt, isSessionInfo } from "./protocol.ts";
 import { getIntercomScopeId } from "../config.ts";
 import { EXACT_SEND_FEATURE, EXTENSION_BUS_FEATURE, SESSION_HELD_ERROR_CODE, type DeliveryDetails } from "../types.ts";
 import type {
@@ -71,6 +71,14 @@ export class IntercomSessionHeldError extends Error {
   constructor(message: string, readonly holder: SessionHolder) {
     super(message);
     this.name = "IntercomSessionHeldError";
+  }
+}
+
+export class IntercomScopeUnsupportedError extends Error {
+  readonly code = "E_SCOPE_UNSUPPORTED";
+  constructor(scopeId: string) {
+    super(`The broker cannot enforce Intercom scope "${scopeId}". Restart all Intercom sessions with the fork's broker.`);
+    this.name = "IntercomScopeUnsupportedError";
   }
 }
 
@@ -210,6 +218,9 @@ export class IntercomClient extends EventEmitter {
       }
       this.socket = socket;
       this.disconnectError = null;
+      const scopeId = getIntercomScopeId();
+      let scopeHealthRequestId = scopeId ? randomUUID() : undefined;
+      const endpointCredentials = typeof target === "string" ? {} : { stateId: target.stateId };
       let settled = false;
       const timeout = setTimeout(() => {
         if (!this._sessionId) {
@@ -282,7 +293,7 @@ export class IntercomClient extends EventEmitter {
       };
 
       const onReaderError = (error: Error) => {
-        if (!connectionEstablished && error.cause instanceof IntercomSessionHeldError) {
+        if (!connectionEstablished && (error.cause instanceof IntercomSessionHeldError || error.cause instanceof IntercomScopeUnsupportedError)) {
           onError(error.cause);
           return;
         }
@@ -296,7 +307,26 @@ export class IntercomClient extends EventEmitter {
         socket.destroy();
       };
 
+      const register = () => writeMessage(socket, {
+        type: "register",
+        session: { ...session, livenessIntervalMs: getLivenessIntervalMs() },
+        ...(sessionId ? { sessionId } : {}),
+        ...(scopeId ? { scopeId } : {}),
+        ...endpointCredentials,
+      });
+
       const reader = createMessageReader((msg) => {
+        if (scopeId && scopeHealthRequestId !== undefined) {
+          // Only the scope-aware fork advertises the existing features in health_ok.
+          if (!isBrokerHealthOkMessage(msg, scopeHealthRequestId)
+            || !Array.isArray(msg.features) || !msg.features.every(feature => typeof feature === "string")
+            || !msg.features.includes(EXACT_SEND_FEATURE)) {
+            throw new IntercomScopeUnsupportedError(scopeId);
+          }
+          scopeHealthRequestId = undefined;
+          register();
+          return;
+        }
         this.handleBrokerMessage(msg);
       }, onReaderError);
       
@@ -320,22 +350,13 @@ export class IntercomClient extends EventEmitter {
       this.once("_registered", onRegistered);
       
       try {
-        const scopeId = getIntercomScopeId();
-        writeMessage(socket, {
-          type: "register",
-          session: { ...session, livenessIntervalMs: getLivenessIntervalMs() },
-          ...(sessionId ? { sessionId } : {}),
-          ...(scopeId ? { scopeId } : {}),
-          ...(typeof target === "string" ? {} : { stateId: target.stateId }),
-        });
-      } catch (error) {
-        cleanupConnectionAttempt();
-        cleanupSocketListeners();
-        if (this.socket === socket) {
-          this.socket = null;
+        if (scopeHealthRequestId === undefined) {
+          register();
+        } else {
+          writeMessage(socket, { type: "health", requestId: scopeHealthRequestId, ...endpointCredentials });
         }
-        socket.destroy();
-        reject(toError(error));
+      } catch (error) {
+        onError(toError(error));
       }
     });
   }

@@ -34,6 +34,7 @@ const PORT_PATH = getBrokerPortFilePath(INTERCOM_DIR);
 const PENDING_ASKS_DIR = join(INTERCOM_DIR, "pending-asks");
 const PENDING_ASK_TEMP_NAME = /^\.tmp\.([1-9]\d*)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const BROKER_STATE_ID = randomUUID();
+const BROKER_FEATURES = [EXTENSION_BUS_FEATURE, EXACT_SEND_FEATURE];
 const MAX_SESSIONS = 128;
 const MAX_PENDING_ASK_EDGES_PER_SESSION = 16;
 const MAX_PENDING_ASK_EDGES = MAX_SESSIONS * 4;
@@ -511,6 +512,7 @@ class IntercomBroker {
         requestId: clientMessage.requestId,
         protocol: INTERCOM_PROTOCOL_NAME,
         version: INTERCOM_PROTOCOL_VERSION,
+        features: BROKER_FEATURES,
       });
       return;
     }
@@ -625,7 +627,7 @@ class IntercomBroker {
         writeMessage(socket, {
           type: "registered",
           sessionId: id,
-          features: [EXTENSION_BUS_FEATURE, EXACT_SEND_FEATURE],
+          features: BROKER_FEATURES,
         });
         this.broadcast({ type: "session_joined", session: info }, key, scopeId);
 

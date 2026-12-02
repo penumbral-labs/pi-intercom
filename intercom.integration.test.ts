@@ -409,6 +409,7 @@ test("opt-in TCP broker requires endpoint state and evicts silent clients", { co
       requestId: "authorized-health",
       protocol: "pi-intercom",
       version: 1,
+      features: ["extension-bus-v1", "exact-send-v1"],
     }]);
 
     const registerMessages = await exchange({
@@ -1301,6 +1302,65 @@ test("IntercomClient refuses cancelMessage without writing a frame on a featurel
     } finally {
       await client.disconnect();
     }
+  });
+});
+
+test("IntercomClient refuses scoped registration before writing a register frame to a featureless broker", { concurrency: false }, async () => {
+  await withFeaturelessBroker(async (_peer, frameTypes) => {
+    const client = new IntercomClient();
+    try {
+      await assert.rejects(connectClientWithScope(client, "legacy-isolated", "scoped-client", "scoped-client"), { code: "E_SCOPE_UNSUPPORTED" });
+      assert.equal(client.isConnected(), false);
+      assert.deepEqual(frameTypes, ["health"]);
+    } finally {
+      await client.disconnect();
+    }
+  });
+});
+
+test("IntercomClient registers in the default scope without a health preflight on a featureless broker", { concurrency: false }, async () => {
+  await withFeaturelessBroker(async (peer, frameTypes) => {
+    const client = new IntercomClient();
+    try {
+      await connectClientWithScope(client, undefined, "default-client", "default-client");
+      assert.equal(client.sessionId, "default-client");
+      assert.deepEqual(await client.listSessions(), [peer]);
+      assert.deepEqual(frameTypes, ["register", "list"]);
+    } finally {
+      await client.disconnect();
+    }
+  });
+});
+
+test("IntercomClient registers in a named scope on the fork broker", { concurrency: false }, async () => {
+  const { planner, cleanup } = await setupClients();
+  const client = new IntercomClient();
+  try {
+    await connectClientWithScope(client, "isolated-scope", "scoped-client", "scoped-client");
+    assert.deepEqual((await client.listSessions()).map(({ id }) => id), ["scoped-client"]);
+    assert.equal((await planner.listSessions()).some(({ id }) => id === "scoped-client"), false);
+  } finally {
+    await client.disconnect();
+    await cleanup();
+  }
+});
+
+test("intercom status reports unsupported scope without registering on a featureless broker", { concurrency: false }, async () => {
+  await withFeaturelessBroker(async (_peer, frameTypes) => {
+    await withIntercomScope("legacy-isolated", async () => {
+      const { default: piIntercomExtension } = await import("./index.ts");
+      const harness = createExtensionHarness("legacy-scoped");
+      try {
+        piIntercomExtension(harness.pi as never);
+        await harness.emitLifecycle("session_start");
+        const tool = harness.tools.find((candidate) => candidate.name === "intercom")!;
+        const result = await tool.execute("legacy-status", { action: "status" }, new AbortController().signal, undefined, harness.ctx);
+        assert.deepEqual(result.details, { error: true, code: "E_SCOPE_UNSUPPORTED" });
+        assert.equal(frameTypes.includes("register"), false);
+      } finally {
+        await harness.emitLifecycle("session_shutdown");
+      }
+    });
   });
 });
 

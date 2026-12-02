@@ -8,9 +8,18 @@ import type {
   SessionInfo,
   SessionRegistration,
 } from "../types.ts";
+import { INTERCOM_PROTOCOL_NAME, INTERCOM_PROTOCOL_VERSION } from "./paths.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function isBrokerHealthOkMessage(message: unknown, requestId: string): message is Record<string, unknown> {
+  return isRecord(message)
+    && message.type === "health_ok"
+    && message.requestId === requestId
+    && message.protocol === INTERCOM_PROTOCOL_NAME
+    && message.version === INTERCOM_PROTOCOL_VERSION;
 }
 
 function isHerdrLocation(value: unknown): boolean {

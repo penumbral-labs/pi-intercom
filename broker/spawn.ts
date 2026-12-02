@@ -6,13 +6,12 @@ import { createRequire } from "module";
 import net from "net";
 import { randomUUID } from "crypto";
 import { createMessageReader, writeMessage } from "./framing.ts";
+import { isBrokerHealthOkMessage } from "./protocol.ts";
 import {
   ensureIntercomRuntimeDir,
   getAgentDirPath,
   getBrokerConnectTarget,
   getIntercomDirPath,
-  INTERCOM_PROTOCOL_NAME,
-  INTERCOM_PROTOCOL_VERSION,
   INTERCOM_RUNTIME_FILE_MODE,
   restrictIntercomRuntimeFile,
   type BrokerConnectTarget,
@@ -64,17 +63,6 @@ function getNodeCommand(nodePath: string): string {
   return executableName && /^node(?:js)?(?:\.exe)?$/i.test(executableName)
     ? nodePath
     : "node";
-}
-
-export function isBrokerHealthOkMessage(message: unknown, requestId: string): boolean {
-  if (typeof message !== "object" || message === null || !("type" in message)) {
-    return false;
-  }
-  const response = message as Record<string, unknown>;
-  return response.type === "health_ok"
-    && response.requestId === requestId
-    && response.protocol === INTERCOM_PROTOCOL_NAME
-    && response.version === INTERCOM_PROTOCOL_VERSION;
 }
 
 export function getBrokerLaunchSpec(

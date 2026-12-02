@@ -15,6 +15,7 @@ All notable changes to the `pi-intercom` extension will be documented in this fi
 - When a receiver confirms it dropped an ask before taking delivery, report cancellation or supersession immediately instead of an unknown, retryable timeout.
 - Refuse duplicate in-flight cancellations and keep late cancel responses from being mistaken for send results.
 - On a pre-0.19 fork broker without `exact-send-v1`, send results still settle and the client refuses message cancellation locally with `E_CANCEL_UNSUPPORTED`.
+- Named scopes require the fork broker's pre-registration capability check. The client refuses scoped connections to older brokers, including stock upstream v0.19.0, with `E_SCOPE_UNSUPPORTED` before joining the roster; default-scope registration is unchanged.
 - On restart, remove temporary ask files only if their writer's PID is no longer running. PID reuse can defer cleanup until a later restart; saved asks and unrelated files are untouched.
 - Enforce the frame size limit on output; refuse oversized broker-wrapped messages without disconnecting peers or leaving an open ask. Contain oversized presence and list responses, and omit oversized receipt diagnostics without changing delivery outcomes.
 - Disambiguate Windows named pipes across agent directories and reject ask timeouts above Node's maximum timer delay.

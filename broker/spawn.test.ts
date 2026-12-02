@@ -5,11 +5,11 @@ import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getIntercomDirPath } from "./paths.ts";
+import { isBrokerHealthOkMessage } from "./protocol.ts";
 import {
   getBrokerLaunchSpec,
   getBrokerSpawnOptions,
   getTsxLoaderPath,
-  isBrokerHealthOkMessage,
 } from "./spawn.ts";
 
 test("getTsxLoaderPath resolves the tsx loader via module resolution", () => {
@@ -112,7 +112,7 @@ test("spawnBrokerIfNeeded includes stderr from default broker startup failures",
     writeFileSync(fakeTsxLoader, "process.stderr.write('fake tsx failed\\n'); process.exit(1);\n");
 
     const sourceDir = path.dirname(fileURLToPath(import.meta.url));
-    for (const fileName of ["spawn.ts", "framing.ts", "paths.ts"]) {
+    for (const fileName of ["spawn.ts", "framing.ts", "paths.ts", "protocol.ts"]) {
       cpSync(path.join(sourceDir, fileName), path.join(brokerDir, fileName));
     }
 
