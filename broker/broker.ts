@@ -32,7 +32,7 @@ const LISTEN_TARGET = getBrokerListenTarget();
 const PID_PATH = join(INTERCOM_DIR, "broker.pid");
 const PORT_PATH = getBrokerPortFilePath(INTERCOM_DIR);
 const PENDING_ASKS_DIR = join(INTERCOM_DIR, "pending-asks");
-const PENDING_ASK_TEMP_NAME = /^\.tmp\.[1-9]\d*\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const PENDING_ASK_TEMP_NAME = /^\.tmp\.([1-9]\d*)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const BROKER_STATE_ID = randomUUID();
 const MAX_SESSIONS = 128;
 const MAX_PENDING_ASK_EDGES_PER_SESSION = 16;
@@ -192,6 +192,20 @@ function isProcessAlive(pid: number): boolean {
     return true;
   } catch (error) {
     return isRecord(error) && error.code === "EPERM";
+  }
+}
+
+function pendingAskTempWriterIsGone(fileName: string): boolean {
+  const match = PENDING_ASK_TEMP_NAME.exec(fileName);
+  if (!match) return false;
+  const pid = Number(match[1]);
+  if (pid > 0x7fffffff) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    // EPERM (or another probe failure) does not prove the writer is gone.
+    return isRecord(error) && error.code === "ESRCH";
   }
 }
 
@@ -1593,7 +1607,7 @@ class IntercomBroker {
       if (!entry.isFile()) continue;
       const filePath = join(PENDING_ASKS_DIR, entry.name);
       if (!entry.name.endsWith(".json")) {
-        if (removeOrphanedTemps && PENDING_ASK_TEMP_NAME.test(entry.name)) rmSync(filePath, { force: true });
+        if (removeOrphanedTemps && pendingAskTempWriterIsGone(entry.name)) rmSync(filePath, { force: true });
         continue;
       }
       let parsed: unknown;

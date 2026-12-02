@@ -4906,23 +4906,32 @@ test("broker writes a local pending ask record for delivered blocking asks", { c
   }
 });
 
+function seedPendingAskRecord(askId: string) {
+  return {
+    askId, messageId: askId, asker: { sessionId: "before-asker", name: null },
+    target: { sessionId: "before-target", name: null }, question: "Persisted question",
+    createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+  };
+}
+
 test("broker removes only orphaned pending ask temp files on restart", { concurrency: false }, async () => {
+  const writer = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+  const [exitCode] = await once(writer, "exit");
+  assert.equal(exitCode, 0);
+  const writerPid = writer.pid!;
+  assert.throws(() => process.kill(writerPid, 0), { code: "ESRCH" });
+
   const validId = "restart-saved-ask";
   const tempId = "restart-staged-ask";
   const validPath = pendingAskRecordPath(validId);
   const askDir = path.dirname(validPath);
-  const tempPath = path.join(askDir, ".tmp.12345.12345678-1234-4abc-8def-0123456789ab");
-  const unrelatedPath = path.join(askDir, ".tmp.12345.unrelated");
-  const seedRecord = (askId: string) => ({
-    askId, messageId: askId, asker: { sessionId: "before-asker", name: null },
-    target: { sessionId: "before-target", name: null }, question: "Persisted question",
-    createdAt: Date.now(), expiresAt: Date.now() + 60_000,
-  });
-  const valid = seedRecord(validId);
+  const tempPath = path.join(askDir, `.tmp.${writerPid}.12345678-1234-4abc-8def-0123456789ab`);
+  const unrelatedPath = path.join(askDir, `.tmp.${writerPid}.unrelated`);
+  const valid = seedPendingAskRecord(validId);
   const unrelated = "Not an ask record";
   mkdirSync(askDir, { recursive: true });
   writeFileSync(validPath, JSON.stringify(valid), { mode: 0o600 });
-  writeFileSync(tempPath, JSON.stringify(seedRecord(tempId)), { mode: 0o600 });
+  writeFileSync(tempPath, JSON.stringify(seedPendingAskRecord(tempId)), { mode: 0o600 });
   writeFileSync(unrelatedPath, unrelated);
 
   let broker: Awaited<ReturnType<typeof setupClients>> | undefined;
@@ -4939,6 +4948,76 @@ test("broker removes only orphaned pending ask temp files on restart", { concurr
   } finally {
     await broker?.cleanup();
     for (const file of [validPath, tempPath, unrelatedPath, pendingAskRecordPath(tempId)]) rmSync(file, { force: true });
+  }
+});
+
+test("broker startup preserves pending ask temp files from live writers", { concurrency: false }, async () => {
+  const validId = "live-writer-saved-ask";
+  const stagedId = "live-writer-staged-ask";
+  const inFlightId = "live-writer-in-flight-ask";
+  const validPath = pendingAskRecordPath(validId);
+  const inFlightPath = pendingAskRecordPath(inFlightId);
+  const askDir = path.dirname(validPath);
+  const stagedPath = path.join(askDir, `.tmp.${process.pid}.12345678-1234-4abc-8def-0123456789ab`);
+  const preload = path.join(sharedHomeDir, "pause-pending-ask-rename.mjs");
+  const paused = path.join(sharedHomeDir, "pending-ask-rename-paused");
+  const release = path.join(sharedHomeDir, "release-pending-ask-rename");
+  writeFileSync(preload, `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const renameSync = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (to === ${JSON.stringify(inFlightPath)}) {
+        fs.writeFileSync(${JSON.stringify(paused)}, from);
+        const wait = new Int32Array(new SharedArrayBuffer(4));
+        const deadline = Date.now() + 5_000;
+        while (!fs.existsSync(${JSON.stringify(release)}) && Date.now() < deadline) Atomics.wait(wait, 0, 0, 10);
+      }
+      renameSync(from, to);
+    };
+    syncBuiltinESMExports();
+  `);
+
+  const { planner, orchestrator, cleanup } = await setupClients(preload);
+  let secondBroker: ChildProcess | undefined;
+  try {
+    const valid = seedPendingAskRecord(validId);
+    const staged = JSON.stringify(seedPendingAskRecord(stagedId));
+    writeFileSync(validPath, JSON.stringify(valid), { mode: 0o600 });
+    writeFileSync(stagedPath, staged, { mode: 0o600 });
+    const sent = planner.send(orchestrator.sessionId!, {
+      messageId: inFlightId, text: "Finish saving after the second broker starts", expectsReply: true,
+    });
+    void sent.catch(() => undefined);
+    await waitForCondition(() => existsSync(paused), "the first broker to reach rename");
+    const inFlightTempName = readFileSync(paused, "utf-8");
+    assert.equal(existsSync(inFlightTempName), true);
+
+    // Use the other transport so the second startup shares the directory without claiming the first endpoint.
+    secondBroker = spawn(process.execPath, [...tsxImportArgs, "-e",
+      "Object.defineProperty(process, 'platform', { value: 'win32' }); import('./broker/broker.ts').catch((error) => { console.error(error); process.exit(1); });",
+    ], {
+      cwd: repoDir,
+      env: { ...process.env, PI_CODING_AGENT_DIR: path.dirname(path.dirname(askDir)), PI_INTERCOM_TRANSPORT: "tcp" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    await waitForBrokerReady(secondBroker);
+    const survived = existsSync(stagedPath) ? readFileSync(stagedPath, "utf-8") : undefined;
+    assert.deepEqual(readPendingAskRecord(validId), valid);
+    assert.equal(existsSync(pendingAskRecordPath(stagedId)), false);
+    assert.equal(existsSync(inFlightPath), false);
+    writeFileSync(release, "");
+    const { delivered, code } = await sent;
+    assert.deepEqual({ stagedPreserved: survived === staged, delivered, code }, { stagedPreserved: true, delivered: true, code: undefined });
+    assert.equal(readPendingAskRecord(inFlightId).askId, inFlightId);
+  } finally {
+    writeFileSync(release, "");
+    if (secondBroker && secondBroker.exitCode === null && secondBroker.signalCode === null) {
+      secondBroker.kill("SIGTERM");
+      await once(secondBroker, "exit");
+    }
+    await cleanup();
+    for (const file of [validPath, stagedPath, inFlightPath, preload, paused, release]) rmSync(file, { force: true });
   }
 });
 
