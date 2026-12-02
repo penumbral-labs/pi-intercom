@@ -40,9 +40,9 @@ From the turn started by that ask, the schema workspace answers in-thread:
 intercom({ action: "reply", message: "Preview is on v2. The v3 schema is only on our local branch." })
 ```
 
-If answering later, use `pending` and reply to the exact `replyTo` when several
-asks could match. The successful reply ends the wait. If there is a new blocking
-question in the other direction, answer first and then make a separate `ask`.
+To answer any other ask, find its exact message ID in `pending` and pass it as
+`replyTo`. The successful reply ends the wait. If there is a new blocking question
+in the other direction, answer first and make a separate `ask` without `replyTo`.
 
 ## Align milestones already owned by the peers
 

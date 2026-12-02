@@ -16,7 +16,8 @@
 A `send` delivery result is not confirmation that the peer has seen the
 message. If delivery succeeded but there is no turn yet, the recipient may be
 busy or may have restricted auto-triggering with `inboundTrigger`. Busy
-non-interactive sessions do not queue messages and may send a busy notice.
+UI-capable sessions (TUI/RPC) queue messages until idle. Busy sessions with no
+UI (print/JSON) do not queue or show them and may send a busy notice.
 
 ## An ask is still waiting or timed out
 

@@ -2,9 +2,9 @@
 name: pi-intercom
 description: |
   Coordinate active, Aaron-owned Pi workspaces on the same machine. Use to find
-  a peer session, share context it needs, ask for a blocking decision, reply to
-  an inbound ask, or handle a contact_supervisor escalation. Use subagents for
-  disposable implementation, review, research, and verification.
+  a peer session, share context it needs, ask for a blocking decision, or reply
+  to an inbound ask or an Intercom-bridged supervisor request. Use subagents
+  for disposable implementation, review, research, and verification.
 ---
 
 # Pi Intercom
@@ -32,7 +32,7 @@ ID and the active session count.
 - **`send`** shares information without waiting for an answer. Give `to` and
   `message`. The result reports broker delivery or failure, not whether the peer
   read it, acted on it, or completed work. Waiting for the broker acknowledgement
-  can itself time out. If `confirmSend` is enabled, sends from an interactive UI
+  can itself time out. If `confirmSend` is enabled, sends from sessions with UI
   prompt for confirmation unless they include `replyTo`.
 - **`ask`** takes `to` and `message` and waits for a matching reply in the same
   turn, without a confirmation prompt. Use it only when blocked on the answer.
@@ -65,24 +65,25 @@ intercom({
 intercom({ action: "reply", message: "Keep the fallback; region stays nullable until the backfill is complete." })
 ```
 
-**Reply targeting:** `reply` takes `message` and threads it to the original
-message. An explicit `replyTo` must be the exact ID of a pending ask; if you
-also pass `to`, it must match that sender. Without `replyTo`, `reply` uses the
-current intercom-triggered turn first, then the sole unresolved inbound ask.
-When replying later with several asks pending, use `intercom({ action: "pending" })`
-to see sender, message ID, elapsed time, and preview. Pass `to` (prefer a full
-session ID) if it uniquely identifies the sender's ask, or use the exact
-`replyTo` to select the ask directly. A successful reply consumes the ask. Give
-a clear answer; if you need a new blocking decision, start a separate `ask`
-after answering.
+**Reply targeting:** A bare `reply` answers the ask that triggered this turn.
+For any other ask, run `intercom({ action: "pending" })` to see sender, message
+ID, elapsed time, and preview, then pass the exact message ID as `replyTo`.
+Without `replyTo`, the current intercom turn takes precedence over `to`. If
+there is no current intercom turn, `reply` falls back to the sole unresolved
+inbound ask; if there are several, `to` can disambiguate only if it matches one
+ask. If you supply `to` with `replyTo`, it must match the selected ask's sender.
 
-**Delivery:** Incoming messages render inline and are recorded in Pi session
-history. By default, an idle recipient can start a turn on receipt. Busy
-interactive sessions queue messages until idle, without interrupting work.
-Busy non-interactive sessions do not queue them; a top-level message can get a
-busy notice instead (a threaded automatic answer for an `ask`). `inboundTrigger`
-controls whether broker messages can start a turn (`always`, `replies`, or
-`never`); `replyHint` adds a reply call to inbound asks by default.
+A successful reply consumes the ask. Give a clear answer; if you need a new
+blocking decision, answer first and then send a separate `ask` without `replyTo`.
+
+**Delivery:** Messages shown inline are recorded in Pi session history. By
+default, an idle recipient can start a turn on receipt. Busy UI-capable sessions
+(TUI/RPC) queue messages until idle, without interrupting work. Busy sessions
+with no UI (print/JSON) do not queue or show those messages; a top-level message
+can get a busy notice instead (a threaded automatic answer for an `ask`).
+`inboundTrigger` controls whether broker messages can start a turn (`always`,
+`replies`, or `never`); `replyHint` adds a reply call to shown inbound asks by
+default.
 
 ## Subagent supervisor escalation
 
@@ -100,10 +101,10 @@ the transport in use; native escalation does not require intercom.
 
 The Intercom bridge uses the configured ask timeout and shares the one outgoing
 reply wait. Its messages identify the run, agent, and child index. As supervisor,
-check that identity and use the hinted `intercom` `reply` for blocking requests;
-if answering later, use `pending` and the targeting rules above. A
-`progress_update` does not need a reply. Return routine completion through
-Subagents, not `contact_supervisor`.
+check that identity and use the hinted bare `reply` for a blocking request that
+triggered this turn. For any other request, check `pending` and pass its exact
+message ID as `replyTo`. A `progress_update` does not need a reply. Return
+routine completion through Subagents, not `contact_supervisor`.
 
 For a bridge interview, reply with plain JSON or a fenced `json` block in the
 provided shape: `{ "responses": [{ "id": "schema", "value": "Stable" }] }`.

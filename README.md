@@ -12,8 +12,8 @@ it owns. Route disposable implementation, review, research, and verification to 
 An idle session is not an available delegate, and opening a new terminal does not change that rule.
 
 Each enabled Pi session connects to a local broker. The broker lists connected sessions and routes messages to the
-one you target. Messages appear inline and are recorded in Pi session history. An inbound message can trigger an
-agent turn; `inboundTrigger` lets you restrict or disable that behavior.
+one you target. Messages shown inline are recorded in Pi session history. An inbound message can trigger an agent
+turn; `inboundTrigger` lets you restrict or disable that behavior.
 
 ## Install
 
@@ -89,25 +89,32 @@ intercom({
 | Parameter | Use |
 | --- | --- |
 | `action` | `list`, `send`, `ask`, `reply`, `pending`, or `status` |
-| `to` | Target session name or ID for `send` and `ask`; a unique ID prefix also works unless it matches a session name. For `reply` disambiguation, prefer the full sender ID. |
+| `to` | Target session name or ID for `send` and `ask`; a unique ID prefix also works unless it matches a session name. For `reply`, `to` is not a substitute for an exact `replyTo`. |
 | `message` | Text for `send`, `ask`, or `reply` |
 | `attachments` | Optional array for `send` and `ask`: `{ type, name, content, language? }`. `type` is `file`, `snippet`, or `context`; `content` is the text itself. |
-| `replyTo` | Optional message ID for threading `send` or `ask`, or selecting the exact pending ask in `reply` |
+| `replyTo` | Exact message ID of a live inbound ask. With `send` or `ask`, that ask must have come from the target; this field is not for threading arbitrary messages. |
+
+If you have a new blocking question for a peer waiting on your answer, reply first, then send a separate `ask`
+without `replyTo`. An `ask` with `replyTo` can be consumed as the answer to the peer's wait rather than recorded
+as a new inbound ask.
 
 | Action | Behavior |
 | --- | --- |
 | `list` | Shows your session and other registered sessions with name, short ID, directory, model, and live status (`idle`, `thinking`, or `tool:<name>`). |
-| `send` | Reports broker delivery or failure, not whether the peer read or acted on the message. Never waits for a reply. `confirmSend: true` prompts in interactive UI unless `replyTo` is supplied. |
+| `send` | Reports broker delivery or failure, not whether the peer read or acted on the message. Never waits for a reply. `confirmSend: true` prompts in sessions with UI unless `replyTo` is supplied. |
 | `ask` | Waits for a matching reply in the same turn, without a confirmation prompt. Defaults to 10 minutes (`PI_INTERCOM_ASK_TIMEOUT_MS` overrides it). Only one outgoing reply wait at a time; cannot target yourself. |
-| `reply` | An explicit `replyTo` selects an exact pending ask; if supplied with `to`, the sender must match. Otherwise uses the current intercom-triggered turn, then the sole unresolved inbound ask. Use `to` or exact `replyTo` to disambiguate multiple pending asks when answering later. A successful reply consumes the ask. |
+| `reply` | A bare `reply` answers the ask that triggered this turn. For any other ask, check `pending` and pass its exact message ID as `replyTo`. If you also supply `to`, it must match that sender. A successful reply consumes the ask. |
 | `pending` | Lists unresolved inbound asks with sender, message ID, elapsed time, and preview. |
 | `status` | Checks connectivity and, when connected, shows your session ID and the active session count. |
 
-Tool calls and results render as compact transcript rows. With `replyHint` enabled (the default), inbound asks
-include a ready-to-use `reply` call. Inbound attachment text appears inline with the message. By default, an idle
-session can start a turn on receipt; busy interactive sessions queue messages until idle. Busy non-interactive sessions
-do not queue incoming messages and may return a busy notice in response to a top-level message. A matching reply
-to an outgoing ask is handled as a tool result rather than starting another turn.
+Without an exact `replyTo`, the current turn takes precedence over `to`. With no current intercom turn, `reply`
+falls back to the sole unresolved inbound ask; if there are several, `to` can disambiguate only if it matches one ask.
+
+Tool calls and results render as compact transcript rows. With `replyHint` enabled (the default), shown inbound
+asks include a ready-to-use `reply` call. Inbound attachment text appears inline with the message. By default, an
+idle session can start a turn on receipt. Busy UI-capable sessions (TUI/RPC) queue messages until idle. Busy
+sessions with no UI (print/JSON) do not queue or show those messages and may return a busy notice for a top-level
+message. A matching reply to an outgoing ask is handled as a tool result rather than starting another turn.
 
 ### `contact_supervisor`
 
@@ -125,7 +132,8 @@ Use the reply hint for the actual transport; native Subagents escalations do not
 | `progress_update` | Send a non-blocking `message` about meaningful progress or an unexpected discovery that changes the plan. Do not use for routine completion handoffs; return the result through Subagents. |
 
 The Intercom bridge uses the configured ask timeout and identifies the run, agent, and child index in the incoming
-message. For blocking requests, use `reply` as hinted; check `pending` if a later response needs disambiguation.
+message. For a blocking request that triggered this turn, use the hinted bare `reply`. To answer any other
+request, check `pending` and pass its exact message ID as `replyTo`.
 
 A bridge `interview` takes `{ title?, description?, questions }`. Each question is
 `{ id, type, question, options?, context? }`, with type `single`, `multi`, `text`, `image`, or `info`. For `single`
@@ -174,7 +182,7 @@ Create `~/.pi/agent/intercom/config.json`:
 |---------|---------|-------------|
 | `brokerCommand` | `"npx"` | Advanced trusted override for the broker executable. The default value is hardened internally to launch the resolved bundled `tsx` CLI through the current Node executable instead of resolving `npx` through `PATH`. |
 | `brokerArgs` | `["--no-install", "tsx"]` | Advanced trusted arguments passed to custom `brokerCommand` before the broker script path |
-| `confirmSend` | false | Show a confirmation dialog before non-reply sends from an interactive session with UI |
+| `confirmSend` | false | Show a confirmation dialog before non-reply sends from a session with UI |
 | `inboundTrigger` | `"always"` | Auto-trigger policy for inbound broker messages: `"always"`, `"replies"`, or `"never"`. Local in-process subagent relay events still trigger the addressed session. |
 | `enabled` | true | Enable/disable intercom entirely |
 | `replyHint` | true | Include reply instruction in incoming messages |
@@ -281,7 +289,7 @@ session-list reply cannot be mistaken for a newer one.
 ## Limitations
 
 - **Same machine only** — Uses local sockets/pipes, no network support
-- **No dedicated intercom log** — Messages are kept in Pi session history, but there is no separate intercom transcript or inbox
+- **No dedicated intercom log** — Messages shown inline are recorded in Pi session history, but there is no separate intercom transcript or inbox
 - **No attachments UI** — `file`, `snippet`, and `context` attachments are supported in the protocol, but not in the compose overlay
 - **Only connected sessions appear** — The list shows Pi sessions that have loaded `pi-intercom` and successfully registered with the broker, not every open Pi process on the machine
 - **Broker lifecycle** — The broker auto-spawns on first use and exits when idle; sessions reconnect automatically if the broker restarts
