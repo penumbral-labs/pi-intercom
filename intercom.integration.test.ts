@@ -4970,8 +4970,11 @@ test("broker startup preserves pending ask temp files from live writers", { conc
       if (to === ${JSON.stringify(inFlightPath)}) {
         fs.writeFileSync(${JSON.stringify(paused)}, from);
         const wait = new Int32Array(new SharedArrayBuffer(4));
-        const deadline = Date.now() + 5_000;
-        while (!fs.existsSync(${JSON.stringify(release)}) && Date.now() < deadline) Atomics.wait(wait, 0, 0, 10);
+        const deadline = Date.now() + 60_000;
+        while (!fs.existsSync(${JSON.stringify(release)})) {
+          if (Date.now() >= deadline) throw new Error("Timed out waiting for the pending ask rename release");
+          Atomics.wait(wait, 0, 0, 10);
+        }
       }
       renameSync(from, to);
     };
