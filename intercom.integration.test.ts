@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { EventEmitter, once } from "node:events";
@@ -4736,6 +4736,141 @@ test("broker bounds pending asks globally", { concurrency: false }, async () => 
     const limited = await planner.send(orchestrator.sessionId!, { text: "One too many globally?", expectsReply: true });
     assert.equal(limited.delivered, false);
     assert.equal(limited.code, "E_ASK_CAPACITY");
+  } finally {
+    await Promise.all(askers.map((asker) => asker.disconnect()));
+    await cleanup();
+  }
+});
+
+test("broker rejects duplicate pending ask IDs without replacing the original edge", { concurrency: false }, async () => {
+  const { planner, orchestrator, cleanup } = await setupClients();
+  const duplicate = new IntercomClient();
+  const received: Message[] = [];
+  orchestrator.on("message", (_from, message) => received.push(message));
+  try {
+    await duplicate.connect({ name: "duplicate-ask-sender", cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() });
+    const original = { messageId: "duplicate-pending-ask-id", text: "Original ask?", expectsReply: true };
+    assert.equal((await planner.send(orchestrator.sessionId!, original)).delivered, true);
+    assert.equal((await planner.send(orchestrator.sessionId!, original)).delivered, true);
+    for (const expectsReply of [true, false]) {
+      const collision = await duplicate.send(orchestrator.sessionId!, { ...original, text: "Replacement", expectsReply });
+      assert.equal(collision.code, "E_MESSAGE_ID_REUSE");
+    }
+    duplicate.cancelAsk(original.messageId);
+    await duplicate.listSessions();
+    assert.deepEqual(readPendingAskRecord(original.messageId).asker, { sessionId: planner.sessionId, name: "planner" });
+    const reply = waitForReply(planner, original.messageId);
+    assert.equal((await orchestrator.send(planner.sessionId!, { text: "Answer", replyTo: original.messageId })).delivered, true);
+    assert.equal((await reply).message.content.text, "Answer");
+    assert.deepEqual(received.map((message) => message.content.text), [original.text]);
+  } finally {
+    await duplicate.disconnect();
+    await cleanup();
+  }
+});
+
+test("broker reserves one reply-and-ask handoff per slot until receipt proof at global capacity", { concurrency: false }, async () => {
+  const { planner: responder, orchestrator: fillerTarget, cleanup } = await withEnv("PI_INTERCOM_RECEIPT_TIMEOUT_MS", "2000", setupClients);
+  const askers: IntercomClient[] = [];
+  const received: Message[][] = [];
+  const askId = (i: number, j: number) => `handoff-test-ask-${i}-${j}`;
+  const nextId = (i: number) => `handoff-test-next-${i}`;
+  const physicalCount = () => readdirSync(path.dirname(pendingAskRecordPath("unused"))).filter((file) => file.startsWith("handoff-test-")).length;
+  const startHandoff = (i: number) => responder.send(askers[i].sessionId!, { messageId: nextId(i), text: "Answer and new question", replyTo: askId(i, 0), expectsReply: true });
+  const proof = (i: number, status: "receiver_received" | "expired") => askers[i].sendMessageReceipt({ messageId: nextId(i), status, timestamp: Date.now() });
+  const seeHandoff = async (i: number, result: Promise<SendResult>) => {
+    // Surface an immediate send refusal on the red path, rather than waiting for a message that will not arrive.
+    await Promise.race([waitForReplyMessage(received[i], nextId(i)), result.then((outcome) => assert.fail(`Handoff settled without receipt: ${outcome.code}`))]);
+  };
+  try {
+    for (let i = 0; i < 32; i++) {
+      const asker = new IntercomClient();
+      askers.push(asker);
+      received.push([]);
+      asker.on("message", (_from, message) => received[i].push(message));
+      await asker.connect({ name: `handoff-asker-${i}`, cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now(), acknowledgesReceipts: true });
+      const count = i < 4 ? 15 : i === 31 ? 7 : 16;
+      for (let j = 0; j < count; j++) {
+        const target = i < 4 && j === 0 ? responder : fillerTarget;
+        assert.equal((await asker.send(target.sessionId!, { messageId: askId(i, j), text: "Original question", expectsReply: true })).delivered, true);
+      }
+    }
+    for (let j = 0; j < 13; j++) {
+      assert.equal((await responder.send(fillerTarget.sessionId!, { messageId: askId(32, j), text: "Filler question", expectsReply: true })).delivered, true);
+    }
+    assert.equal(physicalCount(), 512);
+    assert.equal((await askers[3].send(fillerTarget.sessionId!, { text: "No free slot", expectsReply: true })).code, "E_ASK_CAPACITY");
+
+    const proven = startHandoff(0);
+    await seeHandoff(0, proven);
+    assert.equal(physicalCount(), 513);
+    const second = await responder.send(askers[0].sessionId!, { messageId: "handoff-test-second", text: "Second successor", replyTo: askId(0, 0), expectsReply: true });
+    assert.equal(second.code, "E_ASK_CAPACITY");
+    const chain = await askers[0].send(responder.sessionId!, { messageId: "handoff-test-chain", text: "Chain the unproven successor", replyTo: nextId(0), expectsReply: true });
+    assert.equal(chain.code, "E_ASK_CAPACITY");
+
+    const refused = startHandoff(1);
+    await seeHandoff(1, refused);
+    const timedOut = startHandoff(2);
+    await seeHandoff(2, timedOut);
+    assert.equal(physicalCount(), 515);
+    assert.ok(physicalCount() <= 2 * 512);
+    assert.equal((await startHandoff(3)).code, "E_ASK_CAPACITY", "reservations count against the responder's 16 slots");
+
+    proof(0, "receiver_received");
+    assert.equal((await proven).delivered, true);
+    assert.equal(existsSync(pendingAskRecordPath(askId(0, 0))), false);
+    assert.equal(existsSync(pendingAskRecordPath(nextId(0))), true);
+    assert.equal(physicalCount(), 514);
+    proof(1, "expired");
+    assert.equal((await refused).code, "E_RECEIVER_REFUSED");
+    assert.equal(physicalCount(), 513);
+    assert.equal((await timedOut).code, "E_RECEIPT_TIMEOUT");
+    assert.equal(physicalCount(), 512);
+    for (const i of [1, 2]) {
+      assert.equal(existsSync(pendingAskRecordPath(askId(i, 0))), true);
+      assert.equal(existsSync(pendingAskRecordPath(nextId(i))), false);
+      assert.equal((await askers[i].send(responder.sessionId!, { text: "No orphan successor", replyTo: nextId(i) })).code, "E_REPLY_TARGET");
+    }
+    assert.equal((await askers[0].send(responder.sessionId!, { text: "Answer promoted ask", replyTo: nextId(0) })).delivered, true);
+    assert.equal(existsSync(pendingAskRecordPath(nextId(0))), false);
+    for (const i of [1, 2]) {
+      const messageId = `handoff-test-retry-${i}`;
+      const retry = responder.send(askers[i].sessionId!, { messageId, text: "Answer the still-open ask", replyTo: askId(i, 0) });
+      await waitForReplyMessage(received[i], messageId);
+      askers[i].sendMessageReceipt({ messageId, status: "receiver_received", timestamp: Date.now() });
+      assert.equal((await retry).delivered, true);
+      assert.equal(existsSync(pendingAskRecordPath(askId(i, 0))), false);
+    }
+  } finally {
+    await Promise.all(askers.map((asker) => asker.disconnect()));
+    await cleanup();
+  }
+});
+
+test("broker restart retains prior ask files without counting them against live capacity", { concurrency: false }, async () => {
+  const before = await setupClients();
+  const priorAskerId = before.planner.sessionId!;
+  try {
+    for (let i = 0; i < 16; i++) {
+      assert.equal((await before.planner.send(before.orchestrator.sessionId!, { messageId: `retained-ask-${i}`, text: "Old question", expectsReply: true })).delivered, true);
+    }
+  } finally {
+    await before.cleanup();
+  }
+  const { planner, orchestrator, cleanup } = await setupClients();
+  const askers: IntercomClient[] = [];
+  try {
+    for (let i = 0; i < 16; i++) assert.equal(existsSync(pendingAskRecordPath(`retained-ask-${i}`)), true);
+    for (let i = 0; i < 32; i++) {
+      const asker = new IntercomClient();
+      askers.push(asker);
+      await asker.connect({ name: `restart-cap-asker-${i}`, cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() }, i === 0 ? priorAskerId : undefined);
+      for (let j = 0; j < 16; j++) {
+        assert.equal((await asker.send(orchestrator.sessionId!, { text: "New question", expectsReply: true })).delivered, true);
+      }
+    }
+    assert.equal((await planner.send(orchestrator.sessionId!, { text: "Only live asks exhaust capacity", expectsReply: true })).code, "E_ASK_CAPACITY");
   } finally {
     await Promise.all(askers.map((asker) => asker.disconnect()));
     await cleanup();

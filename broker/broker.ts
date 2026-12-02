@@ -94,6 +94,7 @@ interface PendingReceipt {
   targetSocket: net.Socket;
   scopeId?: string;
   replyTo?: string;
+  reservedAsk?: { edge: AskEdge; predecessor: AskEdge; route: MessageReceiptRoute };
   demoted?: "late_reply";
   timer: NodeJS.Timeout;
 }
@@ -128,6 +129,7 @@ interface AskEdge {
   to: string;
   scopeId?: string;
   createdAt: number;
+  reservedFor?: string;
 }
 
 interface PendingAskRecord {
@@ -252,6 +254,7 @@ class IntercomBroker {
   private askEdges = new Map<string, AskEdge>();
   private askEdgesByAsker = new Map<string, number>();
   private askEdgesByPair = new Map<string, number>();
+  private reservedAskSuccessors = new Map<string, string>();
   private messageReceiptRoutes = new Map<string, MessageReceiptRoute>();
   private disconnectedSessions = new Map<string, DisconnectedSession>();
   private mailboxMessages: MailboxMessage[] = [];
@@ -819,16 +822,26 @@ class IntercomBroker {
             this.writeDeliveryFailure(socket, message.id, "Reply target does not match the pending ask", "E_REPLY_TARGET");
             break;
           }
-          if (message.expectsReply) {
+          const existingAsk = this.askEdges.get(message.id);
+          // replayOrReject above has already checked the fingerprint and handled successful or in-flight retries.
+          const retryingAsk = existingAsk?.from === currentKey && existingAsk.to === target.key && message.expectsReply
+            && this.deliveryRecords.get(this.deliveryRecordKey(currentKey, message.id))?.state === "unknown";
+          if (existingAsk && !retryingAsk) {
+            this.writeDeliveryFailure(socket, message.id, "Duplicate pending ask message ID", "E_MESSAGE_ID_REUSE");
+            break;
+          }
+          let reservedFor: string | undefined;
+          if (message.expectsReply && !retryingAsk) {
             if (this.hasReverseAskEdge(currentKey, target.key, message.replyTo)) {
               this.writeDeliveryFailure(socket, message.id, "Mutual ask refused: target session is already waiting for a reply from this session. Answer its pending ask with reply; a question can go in that reply.", "E_MUTUAL_ASK");
               break;
             }
-            const capacityFailure = this.askCapacityFailure(currentKey);
-            if (capacityFailure) {
-              this.writeDeliveryFailure(socket, message.id, capacityFailure, "E_ASK_CAPACITY");
+            const admission = this.admitAsk(currentKey, message.replyTo);
+            if ("failure" in admission) {
+              this.writeDeliveryFailure(socket, message.id, admission.failure, "E_ASK_CAPACITY");
               break;
             }
+            reservedFor = admission.reservedFor;
           }
           const frame = this.prepareDeliveryFrame(socket, fromSession.info, message, brokerReceivedAt);
           if (!frame) break;
@@ -847,9 +860,9 @@ class IntercomBroker {
             this.updateDeliveryRecord(currentKey, message.supersedes, "failed", `Superseded by ${message.id}`, "E_DELIVERY_SUPERSEDED");
           }
           if (!this.writeDeliveryFrame(socket, target.socket, message.id, frame)) break;
-          if (message.expectsReply) this.addAskEdge(message, fromSession, target, brokerReceivedAt);
+          if (message.expectsReply && !retryingAsk) this.addAskEdge(message, fromSession, target, brokerReceivedAt, reservedFor);
           this.messageReceiptRoutes.set(message.id, { from: currentKey, to: target.key, ...(message.expectsReply ? { expectsReply: true } : {}), createdAt: brokerReceivedAt });
-          this.completeSocketDelivery(socket, currentKey, fromSession.scopeId, target, message, fingerprint);
+          this.completeSocketDelivery(socket, currentKey, fromSession.scopeId, target, message, fingerprint, reservedFor !== undefined ? replyEdge : undefined);
           break;
         }
 
@@ -876,6 +889,10 @@ class IntercomBroker {
           }
           if (replyEdge && (replyEdge.to !== currentKey || replyEdge.from !== disconnectedTarget.key)) {
             this.writeDeliveryFailure(socket, message.id, "Reply target does not match the pending ask", "E_REPLY_TARGET");
+            break;
+          }
+          if (this.askEdges.has(message.id)) {
+            this.writeDeliveryFailure(socket, message.id, "Duplicate pending ask message ID", "E_MESSAGE_ID_REUSE");
             break;
           }
           if (message.expectsReply) {
@@ -1204,7 +1221,7 @@ class IntercomBroker {
 
   // A receiver that promised receipts must confirm before the sender hears "delivered":
   // a socket whose process died still accepts writes.
-  private completeSocketDelivery(senderSocket: net.Socket, fromKey: string, scopeId: string | undefined, target: ConnectedSession, message: Message, fingerprint: string): void {
+  private completeSocketDelivery(senderSocket: net.Socket, fromKey: string, scopeId: string | undefined, target: ConnectedSession, message: Message, fingerprint: string, reservedPredecessor?: AskEdge): void {
     const key = this.deliveryRecordKey(fromKey, message.id);
     const demoted = message.lateReplyTo ? "late_reply" : undefined;
     this.recordDelivery(fromKey, message.id, fingerprint, target.acknowledgesReceipts ? "unknown" : "socket_delivered");
@@ -1225,6 +1242,11 @@ class IntercomBroker {
       targetSocket: target.socket,
       ...(scopeId ? { scopeId } : {}),
       ...(message.replyTo ? { replyTo: message.replyTo } : {}),
+      ...(reservedPredecessor ? { reservedAsk: {
+        edge: this.askEdges.get(message.id)!,
+        predecessor: reservedPredecessor,
+        route: this.messageReceiptRoutes.get(message.id)!,
+      } } : {}),
       ...(demoted ? { demoted } : {}),
       timer,
     });
@@ -1240,7 +1262,9 @@ class IntercomBroker {
       this.updateDeliveryRecord(pending.fromKey, pending.messageId, "socket_delivered");
     }
     // Release the answered ask only now, so a retry of an unconfirmed reply still matches it.
-    this.releaseReplyEdge(pending.replyTo, pending.scopeId);
+    if (!pending.reservedAsk || this.askEdges.get(pending.replyTo!) === pending.reservedAsk.predecessor) {
+      this.releaseReplyEdge(pending.replyTo, pending.scopeId);
+    }
     if (pending.senderSocket.writable) this.writeDeliverySuccess(pending.senderSocket, pending.messageId, "socket_delivered", pending.demoted);
   }
 
@@ -1253,7 +1277,7 @@ class IntercomBroker {
     if (this.deliveryRecords.get(key)?.state === "unknown") {
       this.updateDeliveryRecord(pending.fromKey, pending.messageId, "failed", reason, "E_RECEIVER_REFUSED");
     }
-    this.releaseReplyEdge(pending.messageId, pending.scopeId);
+    if (!this.rollbackReservedAsk(pending)) this.releaseReplyEdge(pending.messageId, pending.scopeId);
     if (pending.senderSocket.writable) this.writeDeliveryFailure(pending.senderSocket, pending.messageId, reason, "E_RECEIVER_REFUSED");
   }
 
@@ -1262,11 +1286,20 @@ class IntercomBroker {
     if (!pending) return;
     clearTimeout(pending.timer);
     this.pendingReceipts.delete(key);
-    // An unconfirmed ask keeps its edge, so a receiver that was only slow can still
-    // reply. pruneAskEdges expires it after the ask timeout if no reply comes.
+    // An ordinary unconfirmed ask remains answerable. A reserved successor must
+    // release its claim instead, leaving the original question available to retry.
+    this.rollbackReservedAsk(pending);
     if (pending.senderSocket.writable) {
       writeMessage(pending.senderSocket, { type: "delivery_failed", messageId: pending.messageId, reason, delivery: "unknown", code, retryable: true, outcomeKnown: false });
     }
+  }
+
+  private rollbackReservedAsk(pending: PendingReceipt): boolean {
+    const reservation = pending.reservedAsk;
+    if (!reservation) return false;
+    if (this.askEdges.get(pending.messageId) === reservation.edge) this.deleteAskEdge(pending.messageId);
+    if (this.messageReceiptRoutes.get(pending.messageId) === reservation.route) this.messageReceiptRoutes.delete(pending.messageId);
+    return true;
   }
 
   private settlePendingReceiptsForSocket(socket: net.Socket): void {
@@ -1299,7 +1332,6 @@ class IntercomBroker {
         return true;
       }
       // Receivers drop duplicate message ids, so a retry of an unconfirmed delivery is safe.
-      this.deliveryRecords.delete(key);
       return false;
     }
     if (record.code === "E_TARGET_REBOUND" && record.retryable) {
@@ -1410,10 +1442,10 @@ class IntercomBroker {
     else counts.delete(key);
   }
 
-  private addAskEdge(message: Message, from: ConnectedSession, to: ConnectedSession, createdAt: number): void {
-    this.deleteAskEdge(message.id);
+  private addAskEdge(message: Message, from: ConnectedSession, to: ConnectedSession, createdAt: number, reservedFor?: string): void {
     this.writePendingAskRecord(message, from, to.info, createdAt);
-    this.askEdges.set(message.id, { from: from.key, to: to.key, scopeId: from.scopeId, createdAt });
+    this.askEdges.set(message.id, { from: from.key, to: to.key, scopeId: from.scopeId, createdAt, reservedFor });
+    if (reservedFor !== undefined) this.reservedAskSuccessors.set(reservedFor, message.id);
     this.countAskEdge(this.askEdgesByAsker, from.key, 1);
     this.countAskEdge(this.askEdgesByPair, this.askPairKey(from.key, to.key), 1);
   }
@@ -1422,6 +1454,13 @@ class IntercomBroker {
     const edge = this.askEdges.get(messageId);
     if (!edge) return;
     this.askEdges.delete(messageId);
+    if (edge.reservedFor !== undefined) this.reservedAskSuccessors.delete(edge.reservedFor);
+    const successorId = this.reservedAskSuccessors.get(messageId);
+    if (successorId !== undefined) {
+      this.reservedAskSuccessors.delete(messageId);
+      const successor = this.askEdges.get(successorId);
+      if (successor) delete successor.reservedFor;
+    }
     this.countAskEdge(this.askEdgesByAsker, edge.from, -1);
     this.countAskEdge(this.askEdgesByPair, this.askPairKey(edge.from, edge.to), -1);
     this.removePendingAskRecord(messageId, edge.scopeId);
@@ -1433,12 +1472,20 @@ class IntercomBroker {
     return count > (answered?.from === to && answered.to === from ? 1 : 0);
   }
 
-  private askCapacityFailure(from: string): string | undefined {
-    if (this.askEdges.size >= MAX_PENDING_ASK_EDGES) return "Too many pending intercom asks";
+  private admitAsk(from: string, replyTo?: string): { reservedFor?: string } | { failure: string } {
+    const globalFailure = "Too many pending intercom asks";
     if ((this.askEdgesByAsker.get(from) ?? 0) >= MAX_PENDING_ASK_EDGES_PER_SESSION) {
-      return "Too many pending intercom asks from this session";
+      return { failure: "Too many pending intercom asks from this session" };
     }
-    return undefined;
+    const answering = replyTo === undefined ? undefined : this.askEdges.get(replyTo);
+    if (answering?.reservedFor !== undefined || (replyTo !== undefined && this.reservedAskSuccessors.has(replyTo))) {
+      return { failure: globalFailure };
+    }
+    // An answered ask and its one reserved successor share a slot until receipt proof.
+    // This bounds the number of live physical edges to twice the logical cap.
+    if (this.askEdges.size - this.reservedAskSuccessors.size < MAX_PENDING_ASK_EDGES) return {};
+    if (answering) return { reservedFor: replyTo };
+    return { failure: globalFailure };
   }
 
   private pruneAskEdges(now = Date.now()): void {
@@ -1982,6 +2029,7 @@ class IntercomBroker {
     this.askEdges.clear();
     this.askEdgesByAsker.clear();
     this.askEdgesByPair.clear();
+    this.reservedAskSuccessors.clear();
     this.messageReceiptRoutes.clear();
     this.disconnectedSessions.clear();
     this.mailboxMessages.length = 0;
