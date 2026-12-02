@@ -5282,6 +5282,41 @@ test("broker rejects duplicate pending ask IDs without replacing the original ed
   }
 });
 
+test("broker preserves a replacement ask when an older reply proves receipt", { concurrency: false }, async () => {
+  const { planner: replacement, orchestrator: responder, cleanup } = await setupClients();
+  const asker = new IntercomClient();
+  const askId = "reused-ask-before-receipt";
+  const replyId = "reply-before-ask-reuse";
+  const received: Message[] = [];
+  asker.on("message", (_from, message) => received.push(message));
+  try {
+    await asker.connect({ name: "original-asker", cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now(), acknowledgesReceipts: true });
+    assert.equal((await asker.send(responder.sessionId!, { messageId: askId, text: "Original question", expectsReply: true })).delivered, true);
+    const reply = responder.send(asker.sessionId!, { messageId: replyId, text: "Answer and new question", replyTo: askId, expectsReply: true });
+    void reply.catch(() => undefined);
+    await Promise.race([waitForReplyMessage(received, replyId), reply.then((result) => assert.fail(`Reply settled without receipt: ${result.code}`))]);
+
+    assert.equal((await asker.cancelMessage(askId)).delivered, true);
+    assert.equal(existsSync(pendingAskRecordPath(askId)), false);
+    assert.equal((await replacement.send(responder.sessionId!, { messageId: askId, text: "Replacement question", expectsReply: true })).delivered, true);
+    const record = readPendingAskRecord(askId);
+    assert.deepEqual(record.asker, { sessionId: replacement.sessionId, name: "planner" });
+
+    asker.sendMessageReceipt({ messageId: replyId, status: "receiver_received", timestamp: Date.now() });
+    assert.equal((await reply).delivered, true);
+    assert.equal(existsSync(pendingAskRecordPath(askId)), true);
+    assert.deepEqual(readPendingAskRecord(askId), record);
+
+    const answered = await responder.send(replacement.sessionId!, { text: "Answer to replacement", replyTo: askId });
+    assert.equal(answered.delivered, true);
+    assert.equal(answered.demoted, undefined);
+    assert.equal(existsSync(pendingAskRecordPath(askId)), false);
+  } finally {
+    await asker.disconnect();
+    await cleanup();
+  }
+});
+
 test("broker reserves one reply-and-ask handoff per slot until receipt proof at global capacity", { concurrency: false }, async () => {
   const { planner: responder, orchestrator: fillerTarget, cleanup } = await withEnv("PI_INTERCOM_RECEIPT_TIMEOUT_MS", "2000", setupClients);
   const askers: IntercomClient[] = [];

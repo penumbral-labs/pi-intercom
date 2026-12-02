@@ -95,8 +95,7 @@ interface PendingReceipt {
   fromKey: string;
   messageId: string;
   targetSocket: net.Socket;
-  scopeId?: string;
-  replyTo?: string;
+  answeredAsk?: { messageId: string; edge: AskEdge };
   askEdge?: AskEdge;
   reservedAsk?: { predecessor: AskEdge; route: MessageReceiptRoute };
   demoted?: "late_reply";
@@ -900,7 +899,7 @@ class IntercomBroker {
           }
           if (!written) break;
           this.messageReceiptRoutes.set(message.id, { from: currentKey, to: target.key, ...(message.expectsReply ? { expectsReply: true } : {}), createdAt: brokerReceivedAt });
-          this.completeSocketDelivery(socket, currentKey, fromSession.scopeId, target, message, fingerprint, reservedFor !== undefined ? replyEdge : undefined);
+          this.completeSocketDelivery(socket, currentKey, fromSession.scopeId, target, message, fingerprint, replyEdge, reservedFor !== undefined);
           break;
         }
 
@@ -943,7 +942,7 @@ class IntercomBroker {
           if (liveMailboxTarget) {
             if (!this.writeDeliveryFrame(socket, liveMailboxTarget.socket, message.id, frame)) break;
             this.messageReceiptRoutes.set(message.id, { from: currentKey, to: liveMailboxTarget.key, createdAt: brokerReceivedAt });
-            this.completeSocketDelivery(socket, currentKey, fromSession.scopeId, liveMailboxTarget, message, fingerprint);
+            this.completeSocketDelivery(socket, currentKey, fromSession.scopeId, liveMailboxTarget, message, fingerprint, replyEdge);
             break;
           }
           this.queueMailboxMessage(fromSession, disconnectedTarget, message, brokerReceivedAt);
@@ -1277,7 +1276,7 @@ class IntercomBroker {
 
   // A receiver that promised receipts must confirm before the sender hears "delivered":
   // a socket whose process died still accepts writes.
-  private completeSocketDelivery(senderSocket: net.Socket, fromKey: string, scopeId: string | undefined, target: ConnectedSession, message: Message, fingerprint: string, reservedPredecessor?: AskEdge): void {
+  private completeSocketDelivery(senderSocket: net.Socket, fromKey: string, scopeId: string | undefined, target: ConnectedSession, message: Message, fingerprint: string, replyEdge?: AskEdge, reservesAskSlot = false): void {
     const key = this.deliveryRecordKey(fromKey, message.id);
     const demoted = message.lateReplyTo ? "late_reply" : undefined;
     this.recordDelivery(fromKey, message.id, fingerprint, target.acknowledgesReceipts ? "unknown" : "socket_delivered");
@@ -1297,11 +1296,10 @@ class IntercomBroker {
       fromKey,
       messageId: message.id,
       targetSocket: target.socket,
-      ...(scopeId ? { scopeId } : {}),
-      ...(message.replyTo ? { replyTo: message.replyTo } : {}),
+      ...(message.replyTo && replyEdge && !reservesAskSlot ? { answeredAsk: { messageId: message.replyTo, edge: replyEdge } } : {}),
       ...(askEdge ? { askEdge } : {}),
-      ...(reservedPredecessor ? { reservedAsk: {
-        predecessor: reservedPredecessor,
+      ...(replyEdge && reservesAskSlot ? { reservedAsk: {
+        predecessor: replyEdge,
         route: this.messageReceiptRoutes.get(message.id)!,
       } } : {}),
       ...(demoted ? { demoted } : {}),
@@ -1319,9 +1317,11 @@ class IntercomBroker {
       this.updateDeliveryRecord(pending.fromKey, pending.messageId, "socket_delivered");
     }
     // Release the answered ask only now, so a retry of an unconfirmed reply still matches it.
-    const { askEdge, reservedAsk } = pending;
+    const { askEdge, answeredAsk, reservedAsk } = pending;
     if (!reservedAsk) {
-      this.releaseReplyEdge(pending.replyTo, pending.scopeId);
+      if (answeredAsk && this.askEdges.get(answeredAsk.messageId) === answeredAsk.edge) {
+        this.deleteAskEdge(answeredAsk.messageId);
+      }
     } else if (askEdge?.reservedFor !== undefined && this.askEdges.get(pending.messageId) === askEdge) {
       const predecessorId = askEdge.reservedFor;
       if (this.askEdges.get(predecessorId) !== reservedAsk.predecessor) {
