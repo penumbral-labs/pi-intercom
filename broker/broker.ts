@@ -156,6 +156,8 @@ interface MessageReceiptRoute {
   mailboxEntry?: MailboxMessage;
   /** Authored identity reserved until this receiver proves receipt, disconnects or expires. */
   unprovedFingerprint?: string;
+  /** Allows an identical retry after this outcome-unknown delivery's replay record is evicted. */
+  retryAfterRecordEviction?: boolean;
   createdAt: number;
 }
 
@@ -911,6 +913,7 @@ class IntercomBroker {
                 control,
               });
               this.releaseInFlightMailboxEntry(this.messageReceiptRoutes.get(message.supersedes));
+              delete this.messageReceiptRoutes.get(message.supersedes)?.retryAfterRecordEviction;
               this.updateDeliveryRecord(currentKey, message.supersedes, "failed", `Superseded by ${message.id}`, "E_DELIVERY_SUPERSEDED");
             }
             written = this.writeDeliveryFrame(socket, target.socket, message.id, frame);
@@ -1044,6 +1047,7 @@ class IntercomBroker {
         const queuedIndex = this.mailboxMessages.findIndex(entry => entry.message.id === clientMessage.messageId && entry.fromKey === currentKey);
         if (queuedIndex >= 0 && !route?.mailboxEntry && sender?.socket === socket) {
           this.mailboxMessages.splice(queuedIndex, 1);
+          delete route?.retryAfterRecordEviction;
           this.updateDeliveryRecord(currentKey, clientMessage.messageId, "failed", "Sender cancelled the queued delivery", "E_DELIVERY_CANCELLED");
           const edge = this.askEdges.get(clientMessage.messageId);
           if (edge?.from === currentKey) {
@@ -1075,6 +1079,7 @@ class IntercomBroker {
           this.deleteAskEdge(clientMessage.messageId);
         }
         this.releaseInFlightMailboxEntry(route);
+        delete route.retryAfterRecordEviction;
         this.updateDeliveryRecord(currentKey, clientMessage.messageId, "failed", "Sender cancelled the delivery", "E_DELIVERY_CANCELLED");
         if (controlWritten && !receiver.acknowledgesReceipts && !this.pendingReceipts.has(this.deliveryRecordKey(currentKey, clientMessage.messageId))) {
           this.messageReceiptRoutes.delete(clientMessage.messageId);
@@ -1228,6 +1233,7 @@ class IntercomBroker {
           this.deleteAskEdge(entry.message.id);
         }
         this.updateDeliveryRecord(entry.fromKey, entry.message.id, "failed", "Mailbox delivery expired", "E_DELIVERY_EXPIRED");
+        delete this.messageReceiptRoutes.get(entry.message.id)?.retryAfterRecordEviction;
         if (!this.releaseInFlightMailboxEntry(this.messageReceiptRoutes.get(entry.message.id))) {
           this.mailboxMessages.splice(index, 1);
         }
@@ -1263,6 +1269,7 @@ class IntercomBroker {
         this.deleteAskEdge(evicted.message.id);
       }
       this.updateDeliveryRecord(evicted.fromKey, evicted.message.id, "failed", "Mailbox capacity evicted the delivery", "E_DELIVERY_EVICTED");
+      delete this.messageReceiptRoutes.get(evicted.message.id)?.retryAfterRecordEviction;
       if (!this.releaseInFlightMailboxEntry(this.messageReceiptRoutes.get(evicted.message.id))) {
         this.mailboxMessages.shift();
       }
@@ -1375,6 +1382,7 @@ class IntercomBroker {
   // A terminal refusal or drop before receipt proof is a known failure, not a timeout.
   private rejectDeliveryReceipt(route: MessageReceiptRoute, messageId: string, receiverSocket: net.Socket, reason: string, code: string): void {
     if (this.releaseInFlightMailboxEntry(route)) {
+      delete route.retryAfterRecordEviction;
       this.updateDeliveryRecord(route.from, messageId, "failed", reason, code);
       return;
     }
@@ -1399,6 +1407,8 @@ class IntercomBroker {
     // release its claim instead, leaving the original question available to retry.
     if (pending.reservedAsk) this.discardPendingReceiptAsk(pending);
     if (pending.senderSocket.writable) {
+      const route = this.messageReceiptRoutes.get(pending.messageId);
+      if (route?.from === pending.fromKey) route.retryAfterRecordEviction = true;
       writeMessage(pending.senderSocket, { type: "delivery_failed", messageId: pending.messageId, reason, delivery: "unknown", code, retryable: true, outcomeKnown: false });
     }
   }
@@ -1429,8 +1439,11 @@ class IntercomBroker {
     const route = this.messageReceiptRoutes.get(messageId);
     const key = this.deliveryRecordKey(fromKey, messageId);
     const record = this.deliveryRecords.get(key);
-    const retryingUnproved = route?.unprovedFingerprint === fingerprint && record?.fingerprint === fingerprint
-      && (record.state === "unknown" || (record.code === "E_TARGET_REBOUND" && record.retryable));
+    const retryingEvicted = !record && route?.retryAfterRecordEviction === true
+      && route.from === fromKey && route.to === targetKey;
+    const retryingUnproved = (retryingEvicted || (record?.fingerprint === fingerprint
+      && (record.state === "unknown" || (record.code === "E_TARGET_REBOUND" && record.retryable))))
+      && route?.unprovedFingerprint === fingerprint;
     // Matching replays were handled first; reserve queued ids before they acquire a receipt route.
     if (
       (route && (route.from !== fromKey || route.to !== targetKey))
@@ -1715,14 +1728,13 @@ class IntercomBroker {
   }
 
   private setMessageReceiptRoute(messageId: string, from: string, target: ConnectedSession, fingerprint: string, now: number, expectsReply = false, mailboxEntry?: MailboxMessage): void {
-    const previous = this.messageReceiptRoutes.get(messageId);
-    const retrying = previous?.unprovedFingerprint !== undefined;
+    // A written retry rebuilds the route without retryAfterRecordEviction, so its later refusal leaves no retry right.
     this.messageReceiptRoutes.set(messageId, {
       from,
       to: target.key,
       ...(expectsReply ? { expectsReply: true } : {}),
       ...(target.acknowledgesReceipts ? { unprovedFingerprint: fingerprint, ...(mailboxEntry ? { mailboxEntry } : {}) } : {}),
-      createdAt: retrying ? previous.createdAt : now,
+      createdAt: now,
     });
   }
 

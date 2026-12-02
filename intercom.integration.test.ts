@@ -2183,6 +2183,142 @@ for (const scenario of ["sender disconnect", "replay cache pressure"] as const) 
   });
 }
 
+test("a retry keeps its receipt reservation for its own receipt window (I2J-reviewer-1)", { concurrency: false }, async () => {
+  const clockDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-receipt-retry-clock-"));
+  const clockPath = path.join(clockDir, "clock.mjs");
+  const advancePath = path.join(clockDir, "advance");
+  writeFileSync(clockPath, `
+    import { existsSync, readFileSync } from "node:fs";
+    const now = Date.now;
+    Date.now = () => now() + (existsSync(${JSON.stringify(advancePath)}) ? Number(readFileSync(${JSON.stringify(advancePath)}, "utf8")) : 0);
+  `);
+  const { planner, orchestrator, cleanup } = await withEnv("PI_INTERCOM_RECEIPT_TIMEOUT_MS", "100", () => setupClients(clockPath));
+  const target = new IntercomClient();
+  const registration = { cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() };
+  const targetId = "receipt-retry-window-target";
+  const mail = { messageId: "receipt-retry-window-mail", text: "Original" };
+  const received: Message[] = [];
+  const originalReceipts: string[] = [];
+  const conflictingReceipts: string[] = [];
+  const unsubscribeOriginal = planner.onMessageReceipt((_from, receipt) => { if (receipt.messageId === mail.messageId) originalReceipts.push(receipt.status); });
+  const unsubscribeConflicting = orchestrator.onMessageReceipt((_from, receipt) => { if (receipt.messageId === mail.messageId) conflictingReceipts.push(receipt.status); });
+  target.on("message", (_from, message: Message) => received.push(message));
+  try {
+    await target.connect({ ...registration, name: targetId, acknowledgesReceipts: true }, targetId);
+    const initial = await planner.send(targetId, mail);
+    writeFileSync(advancePath, String(3590_000));
+    const retry = await planner.send(targetId, mail);
+    writeFileSync(advancePath, String(3602_000));
+
+    const conflict = orchestrator.send(targetId, { ...mail, text: "Conflict" });
+    // Let the broken broker write the conflicting delivery before R proves A's retry.
+    await waitForCondition(() => received.length > 2, "conflicting write", 100).catch(() => undefined);
+    target.sendMessageReceipt({ messageId: mail.messageId, status: "receiver_received", timestamp: Date.now() });
+    const conflictResult = await conflict;
+    await Promise.all([target.listSessions(), planner.listSessions(), orchestrator.listSessions()]);
+    assert.deepEqual({
+      initial: [initial.delivery, initial.code, initial.retryable],
+      retry: [retry.delivery, retry.code, retry.retryable],
+      conflict: [conflictResult.delivery, conflictResult.code],
+      received: received.map(({ content }) => content.text),
+      originalReceipts,
+      conflictingReceipts,
+    }, {
+      initial: ["unknown", "E_RECEIPT_TIMEOUT", true],
+      retry: ["unknown", "E_RECEIPT_TIMEOUT", true],
+      conflict: ["failed", "E_MESSAGE_ID_REUSE"],
+      received: [mail.text, mail.text],
+      originalReceipts: ["receiver_received"],
+      conflictingReceipts: [],
+    });
+  } finally {
+    unsubscribeOriginal();
+    unsubscribeConflicting();
+    await target.disconnect();
+    await cleanup();
+    rmSync(clockDir, { recursive: true, force: true });
+  }
+});
+
+test("an allowed retry survives replay history pressure without weakening terminal refusals (I2J-reviewer-2)", { concurrency: false }, async () => {
+  const { planner, cleanup } = await withEnv("PI_INTERCOM_RECEIPT_TIMEOUT_MS", "100", setupClients);
+  const target = new IntercomClient();
+  const filler = new IntercomClient();
+  const registration = { cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() };
+  const targetId = "receipt-replay-pressure-target";
+  const fillerId = "receipt-replay-pressure-filler";
+  const mail = { messageId: "receipt-replay-pressure-mail", text: "Original" };
+  const finalMail = { messageId: "receipt-replay-pressure-refused", text: "Refuse this" };
+  const cancelMail = { messageId: "receipt-replay-pressure-cancel", text: "Cancel this" };
+  const supersededMail = { messageId: "receipt-replay-pressure-superseded", text: "Supersede this" };
+  const supersedingMail = { messageId: "receipt-replay-pressure-superseding", text: "Replacement", supersedes: supersededMail.messageId };
+  const received: Message[] = [];
+  target.on("message", (_from, message: Message) => received.push(message));
+  try {
+    await target.connect({ ...registration, name: targetId, acknowledgesReceipts: true }, targetId);
+    await filler.connect({ ...registration, name: fillerId }, fillerId);
+    const initial = await planner.send(targetId, mail);
+    const pressure = await sendDeliveryPressure(4096, fillerId, "receipt-replay-history-filler");
+    assert.ok(pressure.every((result) => result.delivery === "socket_delivered"));
+
+    const changed = await planner.send(targetId, { ...mail, text: "Changed" });
+    const identicalRetry = planner.send(targetId, mail);
+    await waitForCondition(() => received.filter(({ id }) => id === mail.messageId).length > 1, "identical retry", 100).catch(() => undefined);
+    target.sendMessageReceipt({ messageId: mail.messageId, status: "receiver_received", timestamp: Date.now() });
+    const identical = await identicalRetry;
+
+    const finalInitial = await planner.send(targetId, finalMail);
+    const finalSend = planner.send(targetId, finalMail);
+    await waitForCondition(() => received.filter(({ id }) => id === finalMail.messageId).length > 1, "final retry", 100).catch(() => undefined);
+    target.sendMessageReceipt({ messageId: finalMail.messageId, status: "expired", timestamp: Date.now() });
+    const finalResult = await finalSend;
+
+    const cancelInitial = await planner.send(targetId, cancelMail);
+    const cancelResult = await planner.cancelMessage(cancelMail.messageId);
+    const supersededInitial = await planner.send(targetId, supersededMail);
+    const supersedingResult = await planner.send(targetId, supersedingMail);
+
+    const terminalPressure = await sendDeliveryPressure(4096, fillerId, "receipt-replay-terminal-filler");
+    assert.ok(terminalPressure.every((result) => result.delivery === "socket_delivered"));
+    const finalRetry = await planner.send(targetId, finalMail);
+    const cancelRetry = await planner.send(targetId, cancelMail);
+    const supersededRetry = await planner.send(targetId, supersededMail);
+    await target.listSessions();
+    assert.deepEqual({
+      initial: [initial.delivery, initial.code, initial.retryable],
+      identical: [identical.delivery, identical.code],
+      changed: [changed.delivery, changed.code],
+      finalInitial: [finalInitial.delivery, finalInitial.code, finalInitial.retryable],
+      final: [finalResult.delivery, finalResult.code],
+      cancelInitial: [cancelInitial.delivery, cancelInitial.code, cancelInitial.retryable],
+      cancel: [cancelResult.delivered, cancelResult.code],
+      supersededInitial: [supersededInitial.delivery, supersededInitial.code, supersededInitial.retryable],
+      superseding: [supersedingResult.delivery, supersedingResult.code, supersedingResult.retryable],
+      finalRetry: [finalRetry.delivery, finalRetry.code],
+      cancelRetry: [cancelRetry.delivery, cancelRetry.code],
+      supersededRetry: [supersededRetry.delivery, supersededRetry.code],
+      received: received.map(({ content }) => content.text),
+    }, {
+      initial: ["unknown", "E_RECEIPT_TIMEOUT", true],
+      identical: ["socket_delivered", undefined],
+      changed: ["failed", "E_MESSAGE_ID_REUSE"],
+      finalInitial: ["unknown", "E_RECEIPT_TIMEOUT", true],
+      final: ["failed", "E_RECEIVER_REFUSED"],
+      cancelInitial: ["unknown", "E_RECEIPT_TIMEOUT", true],
+      cancel: [true, undefined],
+      supersededInitial: ["unknown", "E_RECEIPT_TIMEOUT", true],
+      superseding: ["unknown", "E_RECEIPT_TIMEOUT", true],
+      finalRetry: ["failed", "E_MESSAGE_ID_REUSE"],
+      cancelRetry: ["failed", "E_MESSAGE_ID_REUSE"],
+      supersededRetry: ["failed", "E_MESSAGE_ID_REUSE"],
+      received: [mail.text, mail.text, finalMail.text, finalMail.text, cancelMail.text, supersededMail.text, supersedingMail.text],
+    });
+  } finally {
+    await Promise.all([target.disconnect(), filler.disconnect()]);
+    await cleanup();
+  }
+});
+
 test("broker delivers a mailbox larger than its write cap without dropping the reconnecting session", { concurrency: false }, async () => {
   const { planner, cleanup } = await setupClients();
   const registration = { name: "big-mailbox", cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() };
