@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { Socket } from "node:net";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
@@ -649,8 +650,18 @@ function pendingAskRecordPath(messageId: string): string {
   return path.join(fixtureAgentDir, "intercom", "pending-asks", `${encodeURIComponent(messageId)}.json`);
 }
 
-function readPendingAskRecord(messageId: string): Record<string, unknown> {
-  return JSON.parse(readFileSync(pendingAskRecordPath(messageId), "utf-8")) as Record<string, unknown>;
+function scopedPendingAskBasename(messageId: string, scopeId: string): string {
+  const scopeHash = createHash("sha256").update(scopeId).digest("hex");
+  return `${scopeHash}-${encodeURIComponent(messageId)}.json`;
+}
+
+function scopedPendingAskRecordPath(messageId: string, scopeId: string): string {
+  return path.join(path.dirname(pendingAskRecordPath(messageId)), "scoped", scopedPendingAskBasename(messageId, scopeId));
+}
+
+function readPendingAskRecord(messageId: string, scopeId?: string): Record<string, unknown> {
+  const filePath = scopeId ? scopedPendingAskRecordPath(messageId, scopeId) : pendingAskRecordPath(messageId);
+  return JSON.parse(readFileSync(filePath, "utf-8")) as Record<string, unknown>;
 }
 
 async function waitForPendingAskRecordRemoved(messageId: string): Promise<void> {
@@ -1818,6 +1829,194 @@ test("broker removes a local client killed without disconnecting and queues its 
   }
 });
 
+for (const pressure of ["replay TTL", "replay capacity"] as const) {
+  test(`broker keeps queued replay identity past ${pressure} until cancellation`, { concurrency: false }, async () => {
+    const clockDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-mailbox-clock-"));
+    const clockPath = path.join(clockDir, "clock.mjs");
+    const advancePath = path.join(clockDir, "advance");
+    writeFileSync(clockPath, pressure === "replay TTL" ? `
+      import { existsSync } from "node:fs";
+      const now = Date.now;
+      Date.now = () => now() + (existsSync(${JSON.stringify(advancePath)}) ? 2 * 60 * 60 * 1000 : 0);
+    ` : `
+      const now = Date.now;
+      let offset = 0;
+      Date.now = () => now() + (offset += 10); // Refill the rate limiter without a real-time delay.
+    `);
+    const target = new IntercomClient();
+    let setup: Awaited<ReturnType<typeof setupClients>> | undefined;
+    const registration = { name: "queued-replay-worker", cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() };
+    const targetId = "queued-replay-target";
+    const mail = { messageId: "queued-replay-mail", text: "Deliver at most once" };
+    const received: Message[] = [];
+    target.on("message", (_from, message: Message) => received.push(message));
+    try {
+      setup = await setupClients(clockPath);
+      const { planner, orchestrator } = setup;
+      await target.connect(registration, targetId);
+      await target.disconnect();
+      await waitForNoSessionId(planner, targetId);
+      assert.equal((await planner.send(targetId, mail)).delivery, "queued");
+
+      if (pressure === "replay TTL") {
+        writeFileSync(advancePath, "");
+      } else {
+        for (let i = 0; i < 4096; i += 1) {
+          assert.equal((await planner.send(orchestrator.sessionId!, { text: "Fill replay history" })).delivery, "socket_delivered");
+        }
+      }
+      assert.equal((await planner.send(targetId, mail)).delivery, "queued");
+      assert.equal((await planner.cancelMessage(mail.messageId)).delivered, true);
+      await target.connect(registration, targetId);
+      await target.listSessions();
+      assert.deepEqual(received.map(({ id }) => id), []);
+      assert.equal((await planner.send(targetId, mail)).code, "E_DELIVERY_CANCELLED");
+    } finally {
+      await target.disconnect();
+      await setup?.cleanup();
+      rmSync(clockDir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("broker keeps flushed mail queued until the receiving socket proves receipt, even across reconnects", { concurrency: false }, async () => {
+  const { planner, orchestrator, cleanup } = await setupClients();
+  const sender = new IntercomClient();
+  const target = new IntercomClient();
+  const senderId = "mailbox-proof-sender";
+  const targetId = "mailbox-proof-target";
+  const registration = { cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() };
+  const connectSender = () => sender.connect({ ...registration, name: senderId }, senderId);
+  const connectTarget = () => target.connect({ ...registration, name: targetId, acknowledgesReceipts: true }, targetId);
+  const mail = { messageId: "mailbox-receipt-proof", text: "Keep this until received" };
+  const received: Message[] = [];
+  target.on("message", (_from, message: Message) => received.push(message));
+  const send = () => sender.send(targetId, mail);
+  const prove = (client: IntercomClient) => client.sendMessageReceipt({ messageId: mail.messageId, status: "receiver_received", timestamp: Date.now() });
+  try {
+    await connectSender();
+    await connectTarget();
+    await target.disconnect();
+    await waitForNoSessionId(planner, targetId);
+    assert.equal((await send()).delivery, "queued");
+
+    await connectTarget();
+    await waitForReplyMessage(received, mail.messageId);
+    prove(orchestrator);
+    await orchestrator.listSessions();
+    assert.equal((await send()).delivery, "queued");
+
+    await target.disconnect();
+    await waitForNoSessionId(planner, targetId);
+    assert.equal((await send()).delivery, "queued");
+
+    await connectTarget();
+    await waitForCondition(() => received.length === 2, "redelivery of unconfirmed queued mail");
+    assert.equal((await send()).delivery, "queued");
+    assert.deepEqual(received.map(({ id }) => id), [mail.messageId, mail.messageId]);
+    await sender.disconnect();
+    await waitForNoSessionId(planner, senderId);
+    prove(target);
+    await target.listSessions();
+    await connectSender();
+    assert.equal((await send()).delivery, "socket_delivered");
+
+    await target.disconnect();
+    await waitForNoSessionId(planner, targetId);
+    await connectTarget();
+    await target.listSessions();
+    assert.equal(received.length, 2);
+  } finally {
+    await Promise.all([sender.disconnect(), target.disconnect()]);
+    await cleanup();
+  }
+});
+
+for (const disposition of ["refused", "cancelled", "superseded"] as const) {
+  test(`broker does not redeliver unconfirmed queued mail once ${disposition}`, { concurrency: false }, async () => {
+    const { planner, cleanup } = await setupClients();
+    const target = new IntercomClient();
+    const id = "mailbox-terminal-target";
+    const registration = { name: id, cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now(), acknowledgesReceipts: true };
+    const mail = { messageId: "mailbox-terminal-message", text: "Original" };
+    const received: Message[] = [];
+    const controls: string[] = [];
+    target.on("message", (_from, message: Message) => received.push(message));
+    target.onMessageControl((_from, control) => controls.push(`${control.action}:${control.messageId}`));
+    const prove = (messageId: string, status: "expired" | "receiver_received") => target.sendMessageReceipt({ messageId, status, timestamp: Date.now() });
+    try {
+      await target.connect(registration, id);
+      await target.disconnect();
+      await waitForNoSessionId(planner, id);
+      assert.equal((await planner.send(id, mail)).delivery, "queued");
+      await target.connect(registration, id);
+      await waitForReplyMessage(received, mail.messageId);
+      if (disposition === "refused") {
+        prove(mail.messageId, "expired");
+      } else if (disposition === "cancelled") {
+        assert.equal((await planner.cancelMessage(mail.messageId)).delivered, true);
+        prove(mail.messageId, "receiver_received"); // A late proof cannot undo cancellation.
+      } else {
+        const superseding = planner.send(id, { text: "Replacement", messageId: "mailbox-replacement", supersedes: mail.messageId });
+        void superseding.catch(() => undefined);
+        await waitForReplyMessage(received, "mailbox-replacement");
+        prove("mailbox-replacement", "receiver_received");
+        assert.equal((await superseding).delivery, "socket_delivered");
+      }
+      await target.listSessions();
+      const replay = await planner.send(id, mail);
+      const codes = { refused: "E_RECEIVER_REFUSED", cancelled: "E_DELIVERY_CANCELLED", superseded: "E_DELIVERY_SUPERSEDED" };
+      assert.equal(replay.code, codes[disposition]);
+      const actions = { refused: [], cancelled: [`cancel:${mail.messageId}`], superseded: [`supersede:${mail.messageId}`] };
+      assert.deepEqual(controls, actions[disposition]);
+      await target.disconnect();
+      await waitForNoSessionId(planner, id);
+      await target.connect(registration, id);
+      await target.listSessions();
+      assert.equal(received.filter(({ id: receivedId }) => receivedId === mail.messageId).length, 1);
+    } finally {
+      await target.disconnect();
+      await cleanup();
+    }
+  });
+}
+
+test("broker reserves an evicted mailbox id while its receiver can still send receipts", { concurrency: false }, async () => {
+  const { planner, orchestrator, cleanup } = await withEnv("PI_INTERCOM_RECEIPT_TIMEOUT_MS", "1000", setupClients);
+  const target = new IntercomClient();
+  const offline = new IntercomClient();
+  const registration = { cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() };
+  const targetId = "mailbox-eviction-target";
+  const offlineId = "mailbox-filler-target";
+  const connectTarget = () => target.connect({ ...registration, name: targetId, acknowledgesReceipts: true }, targetId);
+  const mail = { messageId: "evicted-in-flight-mail", text: "Original" };
+  const received: Message[] = [];
+  target.on("message", (_from, message: Message) => received.push(message));
+  try {
+    await connectTarget();
+    await offline.connect({ ...registration, name: offlineId }, offlineId);
+    await Promise.all([target.disconnect(), offline.disconnect()]);
+    await Promise.all([waitForNoSessionId(planner, targetId), waitForNoSessionId(planner, offlineId)]);
+    assert.equal((await planner.send(targetId, mail)).delivery, "queued");
+    await connectTarget();
+    await waitForReplyMessage(received, mail.messageId);
+    await offline.connect({ ...registration, name: "mailbox-extra-sender" }, "mailbox-extra-sender");
+    for (const sender of [planner, orchestrator, offline]) {
+      for (let i = 0; i < 86; i++) assert.equal((await sender.send(offlineId, { text: "Filler" })).delivery, "queued");
+    }
+    assert.equal((await planner.send(targetId, mail)).code, "E_DELIVERY_EVICTED");
+    const conflict = await orchestrator.send(targetId, { ...mail, text: "Conflict" });
+    assert.equal(conflict.code, "E_MESSAGE_ID_REUSE");
+    target.sendMessageReceipt({ messageId: mail.messageId, status: "receiver_received", timestamp: Date.now() });
+    await target.listSessions();
+    assert.deepEqual(received.map(({ content }) => content.text), [mail.text]);
+    assert.equal((await planner.send(targetId, mail)).code, "E_DELIVERY_EVICTED");
+  } finally {
+    await Promise.all([target.disconnect(), offline.disconnect()]);
+    await cleanup();
+  }
+});
+
 test("broker delivers a mailbox larger than its write cap without dropping the reconnecting session", { concurrency: false }, async () => {
   const { planner, cleanup } = await setupClients();
   const registration = { name: "big-mailbox", cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() };
@@ -2391,6 +2590,77 @@ test("broker leaves no pending ask record when persistence fails after writing b
   }
 });
 
+for (const scenario of ["different receivers", "cancel while awaiting proof"] as const) {
+  test(`broker refuses a conflicting live receipt id with ${scenario}`, { concurrency: false }, async () => {
+    const { planner, orchestrator, cleanup } = await withEnv("PI_INTERCOM_RECEIPT_TIMEOUT_MS", "1000", setupClients);
+    const receiver = new IntercomClient();
+    const otherSender = new IntercomClient();
+    const received: Message[] = [];
+    const otherReceived: Message[] = [];
+    receiver.on("message", (_from, message: Message) => received.push(message));
+    orchestrator.on("message", (_from, message: Message) => otherReceived.push(message));
+    const registration = { name: "receipt-id-test", cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() };
+    const messageId = "conflicting-live-receipt-id";
+    const cancelled = scenario === "cancel while awaiting proof";
+    try {
+      await receiver.connect({ ...registration, acknowledgesReceipts: true });
+      await otherSender.connect(registration);
+      const first = planner.send(receiver.sessionId!, { messageId, text: "First send" });
+      void first.catch(() => undefined);
+      await waitForReplyMessage(received, messageId);
+      if (cancelled) assert.equal((await planner.cancelMessage(messageId)).delivered, true);
+
+      const conflict = await otherSender.send(cancelled ? receiver.sessionId! : orchestrator.sessionId!, {
+        messageId, text: "Conflicting send", expectsReply: cancelled,
+      });
+      receiver.sendMessageReceipt({ messageId, status: "receiver_received", timestamp: Date.now() });
+      const original = await first;
+      await Promise.all([receiver.listSessions(), orchestrator.listSessions()]);
+      assert.deepEqual({ conflict: conflict.code, original: original.delivery, received: received.map(({ content }) => content.text), otherReceived: otherReceived.length, persisted: existsSync(pendingAskRecordPath(messageId)) }, {
+        conflict: "E_MESSAGE_ID_REUSE", original: "socket_delivered", received: ["First send"], otherReceived: 0, persisted: false,
+      });
+    } finally {
+      await Promise.all([receiver.disconnect(), otherSender.disconnect()]);
+      await cleanup();
+      rmSync(pendingAskRecordPath(messageId), { force: true });
+    }
+  });
+}
+
+test("broker refuses a conflicting receipt id before writing to a mailbox or a live socket", { concurrency: false }, async () => {
+  const { planner, orchestrator, cleanup } = await setupClients();
+  const target = new IntercomClient();
+  const otherSender = new IntercomClient();
+  const registration = { name: "receipt-id-mailbox", cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() };
+  const targetId = "receipt-id-mailbox-target";
+  const live = { messageId: "live-id-reservation", text: "First seen live" };
+  const queued = { messageId: "queued-id-reservation", text: "First seen queued" };
+  const targetMail: Message[] = [];
+  const liveMail: Message[] = [];
+  target.on("message", (_from, message: Message) => targetMail.push(message));
+  orchestrator.on("message", (_from, message: Message) => liveMail.push(message));
+  try {
+    await target.connect(registration, targetId);
+    await target.disconnect();
+    await waitForNoSessionId(planner, targetId);
+    await otherSender.connect({ ...registration, name: "receipt-id-mailbox-other-sender" });
+
+    assert.equal((await planner.send(orchestrator.sessionId!, live)).delivery, "socket_delivered");
+    const queueConflict = await otherSender.send(targetId, live);
+    assert.equal((await planner.send(targetId, queued)).delivery, "queued");
+    const socketConflict = await otherSender.send(orchestrator.sessionId!, queued);
+
+    await target.connect(registration, targetId);
+    await Promise.all([target.listSessions(), orchestrator.listSessions()]);
+    assert.deepEqual({ codes: [queueConflict.code, socketConflict.code], live: liveMail.map(({ id }) => id), queued: targetMail.map(({ id }) => id) }, {
+      codes: ["E_MESSAGE_ID_REUSE", "E_MESSAGE_ID_REUSE"], live: [live.messageId], queued: [queued.messageId],
+    });
+  } finally {
+    await Promise.all([target.disconnect(), otherSender.disconnect()]);
+    await cleanup();
+  }
+});
+
 for (const status of ["receiver_received", "expired"] as const) {
   test(`broker forwards near-limit ${status} receipts without disconnecting either peer`, { concurrency: false }, async () => {
     const { planner, cleanup } = await setupClients();
@@ -2447,6 +2717,47 @@ test("broker contains an oversized presence broadcast without poisoning list or 
     await cleanup();
   }
 });
+
+for (const [type, fields] of [
+  ["register", ["pid", "startedAt", "lastActivity"]],
+  ["presence", ["contextPct", "contextTokens", "contextWindow"]],
+] as const) {
+  for (const field of fields) {
+    test(`broker rejects nonfinite ${type} ${field} without poisoning the roster`, { concurrency: false }, async () => {
+      const net = await import("node:net");
+      const { getBrokerSocketPath } = await import("./broker/paths.ts");
+      const { planner, orchestrator, cleanup } = await setupClients();
+      // A regression sends invalid roster frames; keep those peer errors observable as disconnects.
+      planner.on("error", () => {});
+      orchestrator.on("error", () => {});
+      const sessionId = "nonfinite-number-client";
+      let socket: import("node:net").Socket | undefined;
+      try {
+        socket = type === "register"
+          ? net.connect(getBrokerSocketPath())
+          : (await connectRawRegistered(sessionId, sessionId)).socket;
+        if (type === "register") await once(socket, "connect", { signal: AbortSignal.timeout(1000) });
+        socket.resume();
+        const malformed = type === "register" ? {
+          type, sessionId, session: { cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now(), [field]: "overflow" },
+        } : { type, [field]: "overflow" };
+        // JSON.stringify would turn Infinity into null; send a JSON number that decodes to Infinity.
+        const payload = Buffer.from(JSON.stringify(malformed).replace('"overflow"', "1e400"));
+        const header = Buffer.alloc(4);
+        header.writeUInt32BE(payload.length);
+        const closed = once(socket, "close", { signal: AbortSignal.timeout(1000) }).then(() => true, () => false);
+        socket.write(Buffer.concat([header, payload]));
+        assert.equal(await closed, true);
+        const roster = await planner.listSessions();
+        assert.equal(roster.some(({ id }) => id === sessionId), false);
+        assert.equal(roster.some(({ id }) => id === orchestrator.sessionId), true);
+      } finally {
+        socket?.destroy();
+        await cleanup();
+      }
+    });
+  }
+}
 
 test("broker returns an oversized list error without disconnecting clients", { concurrency: false }, async () => {
   const { planner, orchestrator, cleanup } = await setupClients();
@@ -4523,6 +4834,42 @@ test("an idle wake sent by another extension covers intercom messages, and inter
   }
 });
 
+test("broker replays equivalent nested fields but keeps attachment order and authored values significant", { concurrency: false }, async () => {
+  const { planner, orchestrator, cleanup } = await setupClients();
+  const received: Message[] = [];
+  orchestrator.on("message", (_from, message: Message) => received.push(message));
+  const file = { type: "file" as const, name: "notes.txt", content: "/tmp/notes.txt", sha256: "example-hash" };
+  const snippet = { type: "snippet" as const, name: "sample", content: "example", language: "text" };
+  const provenance = { type: "extension_outbox" as const, extensionId: "source", extensionName: "Source", requestId: "request" };
+  const origin = { name: "worker", sessionId: "origin-session", machine: "laptop" };
+  const crossMachine = { type: "ssh-relay" as const, version: 1 as const, origin, trust: "ssh-asserted" as const };
+  const original = { messageId: "nested-replay-id", text: "Authored content", attachments: [file, snippet], provenance, crossMachine };
+  try {
+    const send = (message: typeof original) => planner.send(orchestrator.sessionId!, message);
+    assert.equal((await send(original)).delivery, "socket_delivered");
+    const equivalent = await send({
+      ...original,
+      attachments: [{ sha256: file.sha256, content: file.content, name: file.name, type: file.type }, { language: snippet.language, content: snippet.content, name: snippet.name, type: snippet.type }],
+      provenance: { requestId: provenance.requestId, extensionName: provenance.extensionName, extensionId: provenance.extensionId, type: provenance.type },
+      crossMachine: { trust: crossMachine.trust, origin: { machine: origin.machine, sessionId: origin.sessionId, name: origin.name }, version: crossMachine.version, type: crossMachine.type },
+    });
+    assert.deepEqual([equivalent.delivery, equivalent.code], ["socket_delivered", undefined]);
+    for (const changed of [
+      { ...original, attachments: [snippet, file] },
+      { ...original, attachments: [{ ...file, sha256: "other-hash" }, snippet] },
+      { ...original, attachments: [file, { ...snippet, language: "other-language" }] },
+      { ...original, provenance: { ...provenance, requestId: "new-request" } },
+      { ...original, crossMachine: { ...crossMachine, origin: { ...origin, machine: "other-machine" } } },
+    ]) {
+      assert.equal((await send(changed)).code, "E_MESSAGE_ID_REUSE");
+    }
+    await orchestrator.listSessions();
+    assert.deepEqual(received.map(({ id }) => id), [original.messageId]);
+  } finally {
+    await cleanup();
+  }
+});
+
 test("broker rejects changed duplicate message IDs and replays identical sends without reinjection", { concurrency: false }, async () => {
   const { default: piIntercomExtension } = await import("./index.ts");
   const { planner, cleanup } = await setupClients();
@@ -5787,6 +6134,38 @@ test("broker writes a local pending ask record for delivered blocking asks", { c
   }
 });
 
+test("broker keeps default and scoped pending asks in disjoint files", { concurrency: false }, async () => {
+  const { planner, orchestrator, cleanup } = await setupClients();
+  const asker = new IntercomClient();
+  const target = new IntercomClient();
+  const scope = "pending-record-scope";
+  const scopedId = "scoped-ask-id";
+  // In the old layout this default id names the same file as the scoped id.
+  const defaultId = scopedPendingAskBasename(scopedId, scope).slice(0, -".json".length);
+  try {
+    await connectClientWithScope(asker, scope, "scoped-record-asker", "scoped-asker");
+    await connectClientWithScope(target, scope, "scoped-record-target", "scoped-target");
+    assert.equal((await planner.send(orchestrator.sessionId!, { messageId: defaultId, text: "Default question", expectsReply: true })).delivered, true);
+    const defaultRecord = readPendingAskRecord(defaultId);
+    assert.equal((await asker.send(target.sessionId!, { messageId: scopedId, text: "Scoped question", expectsReply: true })).delivered, true);
+
+    assert.deepEqual(readPendingAskRecord(defaultId), defaultRecord);
+    const scopedRecord = readPendingAskRecord(scopedId, scope);
+    assert.equal(scopedRecord.askId, scopedId);
+    assert.equal(scopedRecord.question, "Scoped question");
+    assert.equal((await planner.cancelMessage(defaultId)).delivered, true);
+    assert.equal(existsSync(pendingAskRecordPath(defaultId)), false);
+    assert.deepEqual(readPendingAskRecord(scopedId, scope), scopedRecord);
+    assert.equal((await target.send(asker.sessionId!, { text: "Scoped answer", replyTo: scopedId })).delivered, true);
+    assert.equal(existsSync(scopedPendingAskRecordPath(scopedId, scope)), false);
+  } finally {
+    await Promise.all([asker.disconnect(), target.disconnect()]);
+    await cleanup();
+    rmSync(pendingAskRecordPath(defaultId), { force: true });
+    rmSync(scopedPendingAskRecordPath(scopedId, scope), { force: true });
+  }
+});
+
 function seedPendingAskRecord(askId: string) {
   return {
     askId, messageId: askId, asker: { sessionId: "before-asker", name: null },
@@ -5794,6 +6173,28 @@ function seedPendingAskRecord(askId: string) {
     createdAt: Date.now(), expiresAt: Date.now() + 60_000,
   };
 }
+
+test("broker prunes expired scoped and legacy pending ask files on startup", { concurrency: false }, async () => {
+  const scope = "prune-record-scope";
+  const scopedPath = scopedPendingAskRecordPath("expired-scoped", scope);
+  const legacyPath = path.join(path.dirname(pendingAskRecordPath("unused")), scopedPendingAskBasename("expired-legacy", scope));
+  const validPath = scopedPendingAskRecordPath("live-scoped", scope);
+  const valid = seedPendingAskRecord("live-scoped");
+  const expired = (id: string) => ({ ...seedPendingAskRecord(id), createdAt: 1, expiresAt: 2 });
+  mkdirSync(path.dirname(scopedPath), { recursive: true });
+  writeFileSync(scopedPath, JSON.stringify(expired("expired-scoped")));
+  writeFileSync(legacyPath, JSON.stringify(expired("expired-legacy")));
+  writeFileSync(validPath, JSON.stringify(valid));
+  let setup: Awaited<ReturnType<typeof setupClients>> | undefined;
+  try {
+    setup = await setupClients();
+    assert.deepEqual([existsSync(scopedPath), existsSync(legacyPath)], [false, false]);
+    assert.deepEqual(readPendingAskRecord("live-scoped", scope), valid);
+  } finally {
+    await setup?.cleanup();
+    for (const filePath of [scopedPath, legacyPath, validPath]) rmSync(filePath, { force: true });
+  }
+});
 
 test("broker removes only orphaned pending ask temp files on restart", { concurrency: false }, async () => {
   const writer = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
@@ -7230,6 +7631,37 @@ test("broker does not treat runtime fallback aliases as reconnect identities", {
     await original.disconnect().catch(() => undefined);
     await unrelated.disconnect().catch(() => undefined);
     await replacement.disconnect().catch(() => undefined);
+    await cleanup();
+  }
+});
+
+test("broker does not transfer fallback-alias mail to a new explicit namesake", { concurrency: false }, async () => {
+  const { planner, cleanup } = await setupClients();
+  const original = new IntercomClient();
+  const namesake = new IntercomClient();
+  const originalId = "queued-fallback-owner";
+  const registration = { name: "queued-fallback-alias", cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() };
+  const originalRegistration = { ...registration, runtimeFallbackAlias: true };
+  const namesakeMail: Message[] = [];
+  const originalMail: Message[] = [];
+  namesake.on("message", (_from, message: Message) => namesakeMail.push(message));
+  original.on("message", (_from, message: Message) => originalMail.push(message));
+  try {
+    await original.connect(originalRegistration, originalId);
+    await original.disconnect();
+    await waitForNoSessionId(planner, originalId);
+    const mail = { messageId: "fallback-owner-mail", text: "Keep this for the original ID" };
+    assert.equal((await planner.send(originalId, mail)).delivery, "queued");
+
+    await namesake.connect(registration, "queued-fallback-namesake");
+    await namesake.listSessions(); // A later response on the same socket fences registration-time flush.
+    assert.deepEqual(namesakeMail, []);
+
+    await original.connect(originalRegistration, originalId);
+    await original.listSessions();
+    assert.deepEqual(originalMail.map(({ id }) => id), [mail.messageId]);
+  } finally {
+    await Promise.all([original.disconnect(), namesake.disconnect()]);
     await cleanup();
   }
 });

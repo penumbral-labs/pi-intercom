@@ -1,6 +1,6 @@
 import net from "net";
 import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, unlinkSync } from "fs";
-import { join } from "path";
+import { dirname, join } from "path";
 import { createHash, randomUUID } from "crypto";
 import { encodeFrame, writeFrame, writeMessage, createMessageReader, IntercomFrameTooLargeError, MAX_FRAME_BYTES } from "./framing.ts";
 import { isMessage, isMessageReceipt, isSessionId, isSessionRegistration, messageDeliveryFingerprint } from "./protocol.ts";
@@ -32,6 +32,7 @@ const LISTEN_TARGET = getBrokerListenTarget();
 const PID_PATH = join(INTERCOM_DIR, "broker.pid");
 const PORT_PATH = getBrokerPortFilePath(INTERCOM_DIR);
 const PENDING_ASKS_DIR = join(INTERCOM_DIR, "pending-asks");
+const SCOPED_PENDING_ASKS_DIR = join(PENDING_ASKS_DIR, "scoped");
 const PENDING_ASK_TEMP_NAME = /^\.tmp\.([1-9]\d*)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const BROKER_STATE_ID = randomUUID();
 const BROKER_FEATURES = [EXTENSION_BUS_FEATURE, EXACT_SEND_FEATURE, EXACT_ID_SEND_FEATURE];
@@ -150,6 +151,8 @@ interface MessageReceiptRoute {
   to: string;
   /** Set for asks, so only an ask can be answered by a late reply. Asks are never queued. */
   expectsReply?: boolean;
+  /** Kept in the mailbox until this receiver proves receipt or the delivery is dropped. */
+  mailboxEntry?: MailboxMessage;
   createdAt: number;
 }
 
@@ -227,14 +230,6 @@ function scopedExtensionStateNamespace(scopeId: string | undefined, namespace: s
   return JSON.stringify(["scope", createHash("sha256").update(scopeId).digest("hex"), namespace]);
 }
 
-function scopedPendingAskRecordPath(scopeId: string | undefined, messageId: string): string {
-  if (!scopeId) {
-    return pendingAskRecordPath(messageId);
-  }
-  const scopeHash = createHash("sha256").update(scopeId).digest("hex");
-  return join(PENDING_ASKS_DIR, `${scopeHash}-${encodeURIComponent(messageId)}.json`);
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -255,14 +250,17 @@ function isPendingAskRecord(value: unknown): value is PendingAskRecord {
     && value.expiresAt >= value.createdAt;
 }
 
-function pendingAskRecordPath(messageId: string): string {
-  return join(PENDING_ASKS_DIR, `${encodeURIComponent(messageId)}.json`);
+function pendingAskRecordPath(messageId: string, scopeId?: string): string {
+  const basename = `${encodeURIComponent(messageId)}.json`;
+  if (!scopeId) return join(PENDING_ASKS_DIR, basename);
+  const scopeHash = createHash("sha256").update(scopeId).digest("hex");
+  return join(SCOPED_PENDING_ASKS_DIR, `${scopeHash}-${basename}`);
 }
 
-function ensurePendingAskRecordDir(): void {
-  mkdirSync(PENDING_ASKS_DIR, { recursive: true, mode: INTERCOM_DIR_MODE });
+function ensurePendingAskRecordDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: INTERCOM_DIR_MODE });
   if (process.platform !== "win32") {
-    chmodSync(PENDING_ASKS_DIR, INTERCOM_DIR_MODE);
+    chmodSync(dir, INTERCOM_DIR_MODE);
   }
 }
 
@@ -783,6 +781,7 @@ class IntercomBroker {
         }
 
         const brokerReceivedAt = Date.now();
+        this.pruneMailboxMessages(brokerReceivedAt);
         this.pruneAskEdges();
         this.pruneMessageReceiptRoutes(brokerReceivedAt);
         const replyEdge = message.replyTo ? this.askEdges.get(message.replyTo) : undefined;
@@ -835,6 +834,7 @@ class IntercomBroker {
           if (this.replayOrReject(socket, currentKey, message.id, fingerprint)) {
             break;
           }
+          if (this.rejectConflictingMessageId(socket, currentKey, target.key, message.id)) break;
           if (message.replyTo && !replyEdge && !this.demoteLateReply(message, currentKey, target.key)) {
             this.writeDeliveryFailure(socket, message.id, "Reply target does not match a pending ask", "E_REPLY_TARGET");
             break;
@@ -897,6 +897,7 @@ class IntercomBroker {
                 from: fromSession.info,
                 control,
               });
+              this.releaseInFlightMailboxEntry(this.messageReceiptRoutes.get(message.supersedes));
               this.updateDeliveryRecord(currentKey, message.supersedes, "failed", `Superseded by ${message.id}`, "E_DELIVERY_SUPERSEDED");
             }
             written = this.writeDeliveryFrame(socket, target.socket, message.id, frame);
@@ -921,6 +922,8 @@ class IntercomBroker {
           if (this.replayOrReject(socket, currentKey, message.id, fingerprint)) {
             break;
           }
+          const liveMailboxTarget = this.findUniqueLiveSessionForDisconnectedSession(disconnectedTarget, currentKey);
+          if (this.rejectConflictingMessageId(socket, currentKey, liveMailboxTarget?.key ?? disconnectedTarget.key, message.id)) break;
           // No late-reply demotion here: a disconnected session's receipt routes are cleared.
           if (message.replyTo && !replyEdge) {
             this.writeDeliveryFailure(socket, message.id, "Reply target does not match a pending ask", "E_REPLY_TARGET");
@@ -944,7 +947,6 @@ class IntercomBroker {
           }
           const frame = this.prepareDeliveryFrame(socket, fromSession.info, message, brokerReceivedAt);
           if (!frame) break;
-          const liveMailboxTarget = this.findUniqueLiveSessionForDisconnectedSession(disconnectedTarget, currentKey);
           if (liveMailboxTarget) {
             if (!this.writeDeliveryFrame(socket, liveMailboxTarget.socket, message.id, frame)) break;
             this.messageReceiptRoutes.set(message.id, { from: currentKey, to: liveMailboxTarget.key, createdAt: brokerReceivedAt });
@@ -997,15 +999,18 @@ class IntercomBroker {
             }
           }
         }
-        const deliveryKey = this.deliveryRecordKey(route.from, receipt.messageId);
         if (RECEIPT_PROOF_STATUSES.has(receipt.status)) {
-          this.confirmPendingReceipt(deliveryKey, socket);
+          if (this.releaseInFlightMailboxEntry(route)) {
+            this.updateDeliveryRecord(route.from, receipt.messageId, "socket_delivered");
+          } else {
+            this.confirmPendingReceipt(this.deliveryRecordKey(route.from, receipt.messageId), socket);
+          }
         } else if (receipt.status === "expired") {
-          this.rejectPendingReceipt(deliveryKey, socket, forwardedDetail ?? "Receiver refused the message", "E_RECEIVER_REFUSED");
+          this.rejectDeliveryReceipt(route, receipt.messageId, socket, forwardedDetail ?? "Receiver refused the message", "E_RECEIVER_REFUSED");
         } else if (receipt.status === "cancelled") {
-          this.rejectPendingReceipt(deliveryKey, socket, "Receiver confirmed cancellation", "E_DELIVERY_CANCELLED");
+          this.rejectDeliveryReceipt(route, receipt.messageId, socket, "Receiver confirmed cancellation", "E_DELIVERY_CANCELLED");
         } else if (receipt.status === "superseded") {
-          this.rejectPendingReceipt(deliveryKey, socket, "Receiver confirmed supersession", "E_DELIVERY_SUPERSEDED");
+          this.rejectDeliveryReceipt(route, receipt.messageId, socket, "Receiver confirmed supersession", "E_DELIVERY_SUPERSEDED");
         }
         if (sender && frame) writeFrame(sender.socket, frame);
         break;
@@ -1021,8 +1026,9 @@ class IntercomBroker {
         this.pruneMessageReceiptRoutes();
         this.pruneMailboxMessages();
         const sender = this.sessions.get(currentKey);
+        const route = this.messageReceiptRoutes.get(clientMessage.messageId);
         const queuedIndex = this.mailboxMessages.findIndex(entry => entry.message.id === clientMessage.messageId && entry.fromKey === currentKey);
-        if (queuedIndex >= 0 && sender?.socket === socket) {
+        if (queuedIndex >= 0 && !route?.mailboxEntry && sender?.socket === socket) {
           this.mailboxMessages.splice(queuedIndex, 1);
           this.updateDeliveryRecord(currentKey, clientMessage.messageId, "failed", "Sender cancelled the queued delivery", "E_DELIVERY_CANCELLED");
           const edge = this.askEdges.get(clientMessage.messageId);
@@ -1032,7 +1038,6 @@ class IntercomBroker {
           writeMessage(socket, { type: "delivered", messageId: clientMessage.messageId });
           break;
         }
-        const route = this.messageReceiptRoutes.get(clientMessage.messageId);
         const receiver = route ? this.sessions.get(route.to) : undefined;
         if (route?.from !== currentKey || sender?.socket !== socket || !receiver) {
           writeMessage(socket, {
@@ -1042,7 +1047,7 @@ class IntercomBroker {
           });
           break;
         }
-        writeMessage(receiver.socket, {
+        const controlWritten = writeFrame(receiver.socket, encodeFrame({
           type: "message_control",
           from: sender.info,
           control: {
@@ -1050,12 +1055,16 @@ class IntercomBroker {
             messageId: clientMessage.messageId,
             timestamp: Date.now(),
           },
-        });
+        }));
         const edge = this.askEdges.get(clientMessage.messageId);
         if (edge?.from === currentKey) {
           this.deleteAskEdge(clientMessage.messageId);
         }
+        this.releaseInFlightMailboxEntry(route);
         this.updateDeliveryRecord(currentKey, clientMessage.messageId, "failed", "Sender cancelled the delivery", "E_DELIVERY_CANCELLED");
+        if (controlWritten && !receiver.acknowledgesReceipts && !this.pendingReceipts.has(this.deliveryRecordKey(currentKey, clientMessage.messageId))) {
+          this.messageReceiptRoutes.delete(clientMessage.messageId);
+        }
         writeMessage(socket, { type: "delivered", messageId: clientMessage.messageId });
         break;
       }
@@ -1125,7 +1134,7 @@ class IntercomBroker {
           if (clientMessage.contextPct !== undefined) {
             if (clientMessage.contextPct === null) {
               if (info.contextPct !== undefined) { delete info.contextPct; changed = true; }
-            } else if (typeof clientMessage.contextPct !== "number") {
+            } else if (!Number.isFinite(clientMessage.contextPct)) {
               throw new Error("Invalid presence contextPct");
             } else if (info.contextPct !== clientMessage.contextPct) {
               info.contextPct = clientMessage.contextPct;
@@ -1135,7 +1144,7 @@ class IntercomBroker {
           if (clientMessage.contextTokens !== undefined) {
             if (clientMessage.contextTokens === null) {
               if (info.contextTokens !== undefined) { delete info.contextTokens; changed = true; }
-            } else if (typeof clientMessage.contextTokens !== "number") {
+            } else if (!Number.isFinite(clientMessage.contextTokens)) {
               throw new Error("Invalid presence contextTokens");
             } else if (info.contextTokens !== clientMessage.contextTokens) {
               info.contextTokens = clientMessage.contextTokens;
@@ -1145,7 +1154,7 @@ class IntercomBroker {
           if (clientMessage.contextWindow !== undefined) {
             if (clientMessage.contextWindow === null) {
               if (info.contextWindow !== undefined) { delete info.contextWindow; changed = true; }
-            } else if (typeof clientMessage.contextWindow !== "number") {
+            } else if (!Number.isFinite(clientMessage.contextWindow)) {
               throw new Error("Invalid presence contextWindow");
             } else if (info.contextWindow !== clientMessage.contextWindow) {
               info.contextWindow = clientMessage.contextWindow;
@@ -1203,9 +1212,10 @@ class IntercomBroker {
         if (entry.message.expectsReply) {
           this.deleteAskEdge(entry.message.id);
         }
-        this.messageReceiptRoutes.delete(entry.message.id);
         this.updateDeliveryRecord(entry.fromKey, entry.message.id, "failed", "Mailbox delivery expired", "E_DELIVERY_EXPIRED");
-        this.mailboxMessages.splice(index, 1);
+        if (!this.releaseInFlightMailboxEntry(this.messageReceiptRoutes.get(entry.message.id))) {
+          this.mailboxMessages.splice(index, 1);
+        }
       }
     }
   }
@@ -1233,13 +1243,14 @@ class IntercomBroker {
   private queueMailboxMessage(from: ConnectedSession, target: DisconnectedSession, message: Message, brokerReceivedAt: number): void {
     this.pruneMailboxMessages(brokerReceivedAt);
     while (this.mailboxMessages.length >= MAX_MAILBOX_MESSAGES) {
-      const evicted = this.mailboxMessages.shift();
-      if (!evicted) break;
+      const evicted = this.mailboxMessages[0]!;
       if (evicted.message.expectsReply) {
         this.deleteAskEdge(evicted.message.id);
       }
-      this.messageReceiptRoutes.delete(evicted.message.id);
       this.updateDeliveryRecord(evicted.fromKey, evicted.message.id, "failed", "Mailbox capacity evicted the delivery", "E_DELIVERY_EVICTED");
+      if (!this.releaseInFlightMailboxEntry(this.messageReceiptRoutes.get(evicted.message.id))) {
+        this.mailboxMessages.shift();
+      }
     }
     this.mailboxMessages.push({
       from: { ...from.info },
@@ -1343,7 +1354,12 @@ class IntercomBroker {
   }
 
   // A terminal refusal or drop before receipt proof is a known failure, not a timeout.
-  private rejectPendingReceipt(key: string, receiverSocket: net.Socket, reason: string, code: string): void {
+  private rejectDeliveryReceipt(route: MessageReceiptRoute, messageId: string, receiverSocket: net.Socket, reason: string, code: string): void {
+    if (this.releaseInFlightMailboxEntry(route)) {
+      this.updateDeliveryRecord(route.from, messageId, "failed", reason, code);
+      return;
+    }
+    const key = this.deliveryRecordKey(route.from, messageId);
     const pending = this.pendingReceipts.get(key);
     if (!pending || pending.targetSocket !== receiverSocket) return;
     clearTimeout(pending.timer);
@@ -1387,6 +1403,20 @@ class IntercomBroker {
     return JSON.stringify([fromSessionId, messageId]);
   }
 
+  private rejectConflictingMessageId(socket: net.Socket, fromKey: string, targetKey: string, messageId: string): boolean {
+    const route = this.messageReceiptRoutes.get(messageId);
+    // Matching replays were handled first; reserve queued ids before they acquire a receipt route.
+    if (
+      (route && (route.from !== fromKey || route.to !== targetKey))
+      || this.pendingReceipts.has(this.deliveryRecordKey(fromKey, messageId))
+      || this.mailboxMessages.some((entry) => entry.message.id === messageId)
+    ) {
+      this.writeDeliveryFailure(socket, messageId, "Message id is already in use by a live delivery", "E_MESSAGE_ID_REUSE");
+      return true;
+    }
+    return false;
+  }
+
   private replayOrReject(socket: net.Socket, fromSessionId: string, messageId: string, fingerprint: string): boolean {
     this.pruneDeliveryRecords();
     const key = this.deliveryRecordKey(fromSessionId, messageId);
@@ -1419,12 +1449,16 @@ class IntercomBroker {
 
   private recordDelivery(fromSessionId: string, messageId: string, fingerprint: string, state: DeliveryState, reason?: string, code?: string, retryable = false): void {
     this.pruneDeliveryRecords();
-    while (this.deliveryRecords.size >= MAX_DELIVERY_RECORDS) {
-      const oldest = this.deliveryRecords.keys().next().value;
-      if (oldest === undefined) break;
-      this.deliveryRecords.delete(oldest);
+    const key = this.deliveryRecordKey(fromSessionId, messageId);
+    if (!this.deliveryRecords.has(key) && this.deliveryRecords.size >= MAX_DELIVERY_RECORDS) {
+      // Queued records are bounded by the smaller mailbox cap and leave with their entries.
+      for (const [oldest, record] of this.deliveryRecords) {
+        if (record.state === "queued") continue;
+        this.deliveryRecords.delete(oldest);
+        break;
+      }
     }
-    this.deliveryRecords.set(this.deliveryRecordKey(fromSessionId, messageId), {
+    this.deliveryRecords.set(key, {
       fingerprint,
       state,
       ...(reason ? { reason } : {}),
@@ -1436,17 +1470,28 @@ class IntercomBroker {
 
   private pruneDeliveryRecords(now = Date.now()): void {
     for (const [key, record] of this.deliveryRecords) {
-      if (now - record.createdAt > DELIVERY_RECORD_RETENTION_MS) this.deliveryRecords.delete(key);
+      if (record.state !== "queued" && now - record.createdAt > DELIVERY_RECORD_RETENTION_MS) this.deliveryRecords.delete(key);
     }
   }
 
   private updateDeliveryRecord(fromSessionId: string, messageId: string, state: DeliveryState, reason?: string, code?: string): void {
     const record = this.deliveryRecords.get(this.deliveryRecordKey(fromSessionId, messageId));
     if (!record) return;
+    if (record.state === "queued" && state !== "queued") record.createdAt = Date.now();
     record.state = state;
     record.reason = reason;
     record.code = code;
     record.retryable = false;
+  }
+
+  private releaseInFlightMailboxEntry(route: MessageReceiptRoute | undefined): boolean {
+    if (!route?.mailboxEntry) return false;
+    const index = this.mailboxMessages.indexOf(route.mailboxEntry);
+    if (index >= 0) this.mailboxMessages.splice(index, 1);
+    // Keep a normal receipt route: especially after a drop, a late receipt must not match another delivery.
+    delete route.mailboxEntry;
+    route.createdAt = Date.now();
+    return true;
   }
 
   private flushMailboxForSession(session: ConnectedSession, now = Date.now()): void {
@@ -1456,7 +1501,7 @@ class IntercomBroker {
 
     for (let index = 0; index < this.mailboxMessages.length;) {
       const entry = this.mailboxMessages[index]!;
-      if (!sameScope(entry.targetScopeId, session.scopeId)) {
+      if (!sameScope(entry.targetScopeId, session.scopeId) || this.messageReceiptRoutes.get(entry.message.id)?.mailboxEntry) {
         index += 1;
         continue;
       }
@@ -1471,6 +1516,7 @@ class IntercomBroker {
         uniqueMailboxIdentity
         && sessionName
         && !matchesSenderIdentity
+        && !entry.target.runtimeFallbackAlias
         && entry.target.name?.toLowerCase() === sessionName
         && sameCwd(entry.target.cwd, session.info.cwd),
       );
@@ -1486,21 +1532,29 @@ class IntercomBroker {
         return;
       }
 
-      this.mailboxMessages.splice(index, 1);
+      const deliveredAt = Date.now();
       try {
-        const deliveredMessage: Message = { ...entry.message, brokerDeliveredAt: Date.now() };
-        writeMessage(session.socket, { type: "message", from: entry.from, message: deliveredMessage });
+        const deliveredMessage: Message = { ...entry.message, brokerDeliveredAt: deliveredAt };
+        const frame = encodeFrame({ type: "message", from: entry.from, message: deliveredMessage });
+        if (!writeFrame(session.socket, frame)) return;
       } catch (error) {
         if (!(error instanceof IntercomFrameTooLargeError)) throw error;
+        this.mailboxMessages.splice(index, 1);
         this.updateDeliveryRecord(entry.fromKey, entry.message.id, "failed", MESSAGE_TOO_LARGE_REASON, "E_MESSAGE_TOO_LARGE");
         continue;
       }
       this.messageReceiptRoutes.set(entry.message.id, {
         from: entry.fromKey,
         to: session.key,
-        createdAt: entry.message.brokerReceivedAt ?? entry.queuedAt,
+        ...(session.acknowledgesReceipts ? { mailboxEntry: entry } : {}),
+        createdAt: deliveredAt,
       });
-      this.updateDeliveryRecord(entry.fromKey, entry.message.id, "socket_delivered");
+      if (session.acknowledgesReceipts) {
+        index += 1;
+      } else {
+        this.mailboxMessages.splice(index, 1);
+        this.updateDeliveryRecord(entry.fromKey, entry.message.id, "socket_delivered");
+      }
     }
   }
 
@@ -1576,7 +1630,6 @@ class IntercomBroker {
   }
 
   private writePendingAskRecord(message: Message, from: ConnectedSession, target: SessionInfo, createdAt: number): void {
-    ensurePendingAskRecordDir();
     const record: PendingAskRecord = {
       askId: message.id,
       messageId: message.id,
@@ -1586,8 +1639,10 @@ class IntercomBroker {
       createdAt,
       expiresAt: createdAt + this.askTimeoutMs,
     };
-    const filePath = scopedPendingAskRecordPath(from.scopeId, message.id);
-    const tempPath = join(PENDING_ASKS_DIR, `.tmp.${process.pid}.${randomUUID()}`);
+    const filePath = pendingAskRecordPath(message.id, from.scopeId);
+    const dir = dirname(filePath);
+    ensurePendingAskRecordDir(dir);
+    const tempPath = join(dir, `.tmp.${process.pid}.${randomUUID()}`);
     try {
       writeFileSync(tempPath, `${JSON.stringify(record, null, 2)}\n`, { mode: INTERCOM_RUNTIME_FILE_MODE, flag: "wx" });
       restrictIntercomRuntimeFile(tempPath);
@@ -1599,7 +1654,7 @@ class IntercomBroker {
 
   private removePendingAskRecord(messageId: string, scopeId?: string): void {
     try {
-      unlinkSync(scopedPendingAskRecordPath(scopeId, messageId));
+      unlinkSync(pendingAskRecordPath(messageId, scopeId));
     } catch (error) {
       if (!isRecord(error) || error.code !== "ENOENT") {
         throw error;
@@ -1608,10 +1663,17 @@ class IntercomBroker {
   }
 
   private prunePendingAskRecords({ now = Date.now(), removeOrphanedTemps = false }: { now?: number; removeOrphanedTemps?: boolean } = {}): void {
-    ensurePendingAskRecordDir();
-    for (const entry of readdirSync(PENDING_ASKS_DIR, { withFileTypes: true })) {
+    ensurePendingAskRecordDir(PENDING_ASKS_DIR);
+    this.prunePendingAskRecordDir(PENDING_ASKS_DIR, now, removeOrphanedTemps);
+  }
+
+  private prunePendingAskRecordDir(dir: string, now: number, removeOrphanedTemps: boolean): void {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const filePath = join(dir, entry.name);
+      if (filePath === SCOPED_PENDING_ASKS_DIR && entry.isDirectory()) {
+        this.prunePendingAskRecordDir(filePath, now, removeOrphanedTemps);
+      }
       if (!entry.isFile()) continue;
-      const filePath = join(PENDING_ASKS_DIR, entry.name);
       if (!entry.name.endsWith(".json")) {
         if (removeOrphanedTemps && pendingAskTempWriterIsGone(entry.name)) rmSync(filePath, { force: true });
         continue;
@@ -1631,7 +1693,7 @@ class IntercomBroker {
 
   private pruneMessageReceiptRoutes(now = Date.now()): void {
     for (const [messageId, route] of this.messageReceiptRoutes) {
-      if (now - route.createdAt > MESSAGE_RECEIPT_ROUTE_RETENTION_MS) {
+      if (!route.mailboxEntry && now - route.createdAt > MESSAGE_RECEIPT_ROUTE_RETENTION_MS) {
         this.messageReceiptRoutes.delete(messageId);
       }
     }
@@ -1639,7 +1701,8 @@ class IntercomBroker {
 
   private clearMessageReceiptRoutesForSession(sessionKey: string): void {
     for (const [messageId, route] of this.messageReceiptRoutes) {
-      if (route.from === sessionKey || route.to === sessionKey) {
+      // A queued sender already got its result; only loss of the receiving socket makes mail flushable again.
+      if (route.to === sessionKey || (route.from === sessionKey && !route.mailboxEntry)) {
         this.messageReceiptRoutes.delete(messageId);
       }
     }

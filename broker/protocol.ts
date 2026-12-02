@@ -186,14 +186,28 @@ export function messageDeliveryFingerprint(message: Message, targetId: string): 
   return JSON.stringify({
     targetId,
     text: message.content.text,
-    attachments: message.content.attachments,
+    attachments: message.content.attachments?.map(({ type, name, content, language, sha256 }) => ({ type, name, content, language, sha256 })),
     replyTo: message.replyTo,
     expectsReply: message.expectsReply,
     noWake: message.noWake,
     supersedes: message.supersedes,
     retryOf: message.retryOf,
-    provenance: message.provenance,
-    crossMachine: message.crossMachine,
+    provenance: message.provenance && {
+      type: message.provenance.type,
+      extensionId: message.provenance.extensionId,
+      extensionName: message.provenance.extensionName,
+      requestId: message.provenance.requestId,
+    },
+    crossMachine: message.crossMachine && {
+      type: message.crossMachine.type,
+      version: message.crossMachine.version,
+      origin: {
+        name: message.crossMachine.origin.name,
+        sessionId: message.crossMachine.origin.sessionId,
+        machine: message.crossMachine.origin.machine,
+      },
+      trust: message.crossMachine.trust,
+    },
   });
 }
 
@@ -267,9 +281,9 @@ export function isSessionRegistration(value: unknown): value is SessionRegistrat
   if (
     typeof value.cwd !== "string"
     || typeof value.model !== "string"
-    || typeof value.pid !== "number"
-    || typeof value.startedAt !== "number"
-    || typeof value.lastActivity !== "number"
+    || !Number.isFinite(value.pid)
+    || !Number.isFinite(value.startedAt)
+    || !Number.isFinite(value.lastActivity)
   ) {
     return false;
   }
