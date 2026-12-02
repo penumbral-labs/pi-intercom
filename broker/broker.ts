@@ -170,6 +170,7 @@ interface MailboxMessage {
   target: SessionInfo;
   targetKey: string;
   targetScopeId?: string;
+  exactId: boolean;
   message: Message;
   queuedAt: number;
 }
@@ -922,7 +923,7 @@ class IntercomBroker {
           if (this.replayOrReject(socket, currentKey, message.id, fingerprint)) {
             break;
           }
-          const liveMailboxTarget = this.findUniqueLiveSessionForDisconnectedSession(disconnectedTarget, currentKey);
+          const liveMailboxTarget = exactId ? null : this.findUniqueLiveSessionForDisconnectedSession(disconnectedTarget, currentKey);
           if (this.rejectConflictingMessageId(socket, currentKey, liveMailboxTarget?.key ?? disconnectedTarget.key, message.id)) break;
           // No late-reply demotion here: a disconnected session's receipt routes are cleared.
           if (message.replyTo && !replyEdge) {
@@ -953,7 +954,7 @@ class IntercomBroker {
             this.completeSocketDelivery(socket, currentKey, fromSession.scopeId, liveMailboxTarget, message, fingerprint, replyEdge);
             break;
           }
-          this.queueMailboxMessage(fromSession, disconnectedTarget, message, brokerReceivedAt);
+          this.queueMailboxMessage(fromSession, disconnectedTarget, message, brokerReceivedAt, exactId);
           this.releaseReplyEdge(message.replyTo, fromSession.scopeId);
           this.recordDelivery(currentKey, message.id, fingerprint, "queued");
           this.writeDeliverySuccess(socket, message.id, "queued");
@@ -1240,7 +1241,7 @@ class IntercomBroker {
     return false;
   }
 
-  private queueMailboxMessage(from: ConnectedSession, target: DisconnectedSession, message: Message, brokerReceivedAt: number): void {
+  private queueMailboxMessage(from: ConnectedSession, target: DisconnectedSession, message: Message, brokerReceivedAt: number, exactId: boolean): void {
     this.pruneMailboxMessages(brokerReceivedAt);
     while (this.mailboxMessages.length >= MAX_MAILBOX_MESSAGES) {
       const evicted = this.mailboxMessages[0]!;
@@ -1259,6 +1260,7 @@ class IntercomBroker {
       target: { ...target.info },
       targetKey: target.key,
       ...(target.scopeId ? { targetScopeId: target.scopeId } : {}),
+      exactId,
       message: { ...message, brokerReceivedAt },
       queuedAt: brokerReceivedAt,
     });
@@ -1513,7 +1515,8 @@ class IntercomBroker {
         && sameCwd(entry.from.cwd, session.info.cwd),
       );
       const matchesUniqueName = Boolean(
-        uniqueMailboxIdentity
+        !entry.exactId
+        && uniqueMailboxIdentity
         && sessionName
         && !matchesSenderIdentity
         && !entry.target.runtimeFallbackAlias

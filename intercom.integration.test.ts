@@ -5846,6 +5846,64 @@ test("exact sends reject live name and offline ID prefix matches, without changi
   }
 });
 
+test("queued exact-id mail waits for the same ID while ordinary mail follows the same-name, same-cwd successor (PR5-CR-14)", { concurrency: false }, async () => {
+  const { orchestrator, cleanup } = await setupClients();
+  const target = new IntercomClient();
+  const successor = new IntercomClient();
+  const targetId = "exact-mailbox-target";
+  const name = "exact-mailbox-name";
+  const successorMessages: string[] = [];
+  const targetMessages: string[] = [];
+  successor.on("message", (_from, message: Message) => successorMessages.push(message.id));
+  target.on("message", (_from, message: Message) => targetMessages.push(message.id));
+  try {
+    await connectClientWithScope(target, undefined, targetId, name);
+    const previousEpoch = (await orchestrator.listSessions()).find(({ id }) => id === targetId)?.endpointEpoch;
+    assert.ok(previousEpoch);
+    await target.disconnect();
+
+    const exact = await orchestrator.send(targetId, { text: "Exact mailbox mail", exactId: true });
+    const ordinary = await orchestrator.send(targetId, { text: "Ordinary mailbox mail" });
+    assert.deepEqual([exact.delivery, ordinary.delivery], ["queued", "queued"]);
+
+    await connectClientWithScope(successor, undefined, `${targetId}-successor`, name);
+    // The list reply follows any registration-time delivery on this socket.
+    await successor.listSessions();
+    assert.deepEqual(successorMessages, [ordinary.id]);
+
+    await connectClientWithScope(target, undefined, targetId, "renamed-exact-target");
+    const newEpoch = (await target.listSessions()).find(({ id }) => id === targetId)?.endpointEpoch;
+    assert.ok(newEpoch);
+    assert.notEqual(newEpoch, previousEpoch);
+    assert.deepEqual(targetMessages, [exact.id]);
+  } finally {
+    await Promise.all([target.disconnect(), successor.disconnect()]);
+    await cleanup();
+  }
+});
+
+test("exact-id mail skips immediate handoff to a live same-name, same-cwd successor (PR5-CR-14)", { concurrency: false }, async () => {
+  const { planner, orchestrator, cleanup } = await setupClients();
+  const successor = new IntercomClient();
+  const successorMessages: string[] = [];
+  successor.on("message", (_from, message: Message) => successorMessages.push(message.id));
+  try {
+    const targetId = planner.sessionId!;
+    await planner.disconnect();
+    await connectClientWithScope(successor, undefined, "live-mailbox-successor", "planner");
+
+    const exact = await orchestrator.send(targetId, { text: "Exact mail with a live namesake", exactId: true });
+    const ordinary = await orchestrator.send(targetId, { text: "Ordinary mail with a live namesake" });
+    await successor.listSessions();
+    assert.deepEqual({ exact: exact.delivery, ordinary: ordinary.delivery, received: successorMessages }, {
+      exact: "queued", ordinary: "socket_delivered", received: [ordinary.id],
+    });
+  } finally {
+    await successor.disconnect();
+    await cleanup();
+  }
+});
+
 test("explicit offline supervisor ID refuses to send on a featureless broker (PR5-CR-14)", { concurrency: false }, async () => {
   const { default: piIntercomExtension } = await import("./index.ts");
   await withIntercomScope(undefined, () => withFeaturelessBroker(async (peer, frames) => {
