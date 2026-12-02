@@ -1,11 +1,10 @@
 // Ordering is measured from a real AgentSession's model inputs, not mocked delivery options.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
-import { once } from "node:events";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import type { Message, MessageReceipt, SessionInfo } from "./types.ts";
 
@@ -69,34 +68,50 @@ async function waitFor(predicate: () => boolean, description: string, timeoutMs 
   }
 }
 
-async function startBroker(): Promise<ChildProcess> {
-  const broker: ChildProcess = spawn(process.execPath, ["--import", pathToFileURL(getTsxLoaderPath()).href, path.join(repoDir, "broker", "broker.ts")], {
+async function startBroker(): Promise<() => Promise<void>> {
+  const broker = spawn(process.execPath, ["--import", pathToFileURL(getTsxLoaderPath()).href, path.join(repoDir, "broker", "broker.ts")], {
     cwd: repoDir,
     env: { ...process.env, HOME: sharedHomeDir, USERPROFILE: sharedHomeDir },
     stdio: ["ignore", "pipe", "pipe"],
   });
+  const terminated = new Promise<void>((resolve) => broker.once("close", () => resolve()));
+  const stopBroker = async () => {
+    if (broker.pid !== undefined && !broker.killed && broker.exitCode === null && broker.signalCode === null) {
+      broker.kill("SIGTERM");
+    }
+    await terminated;
+  };
   try {
     await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error("Broker startup timed out")), 10000);
-      broker.stdout!.on("data", (chunk: Buffer) => {
+      const cleanup = () => {
+        clearTimeout(timeout);
+        broker.stdout.off("data", onStdout);
+        broker.off("error", onError);
+        broker.off("exit", onExit);
+      };
+      const onError = (error: Error) => {
+        cleanup();
+        reject(error);
+      };
+      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        onError(new Error(`Broker exited before startup (code=${code}, signal=${signal})`));
+      };
+      const onStdout = (chunk: Buffer) => {
         if (chunk.toString().includes("Intercom broker started")) {
-          clearTimeout(timeout);
+          cleanup();
           resolve();
         }
-      });
-      broker.once("exit", (code: number | null, signal: NodeJS.Signals | null) => {
-        clearTimeout(timeout);
-        reject(new Error(`Broker exited before startup (code=${code}, signal=${signal})`));
-      });
+      };
+      const timeout = setTimeout(() => onError(new Error("Broker startup timed out")), 10000);
+      broker.stdout.on("data", onStdout);
+      broker.once("error", onError);
+      broker.once("exit", onExit);
     });
   } catch (error) {
-    if (broker.exitCode === null && broker.signalCode === null) {
-      broker.kill("SIGTERM");
-      await once(broker, "exit").catch(() => undefined);
-    }
+    await stopBroker();
     throw error;
   }
-  return broker;
+  return stopBroker;
 }
 
 interface PiWorker {
@@ -206,13 +221,12 @@ interface Fixture {
 }
 
 async function setupFixture(): Promise<Fixture> {
-  const broker = await startBroker();
+  const stopBroker = await startBroker();
   const planner = new IntercomClient();
   try {
     await planner.connect({ name: "planner", cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() });
   } catch (error) {
-    broker.kill("SIGTERM");
-    await once(broker, "exit").catch(() => undefined);
+    await stopBroker();
     throw error;
   }
   const receipts = new Map<string, string[]>();
@@ -228,8 +242,7 @@ async function setupFixture(): Promise<Fixture> {
         return await createPiWorker(name);
       } catch (error) {
         await planner.disconnect().catch(() => undefined);
-        broker.kill("SIGTERM");
-        await once(broker, "exit").catch(() => undefined);
+        await stopBroker();
         throw error;
       }
     },
@@ -239,20 +252,69 @@ async function setupFixture(): Promise<Fixture> {
       `${status} receipt for ${messageId}`,
     ),
     waitForSession: async (name) => {
-      let found: SessionInfo | undefined;
-      await waitFor(() => {
-        void planner.listSessions().then((sessions: SessionInfo[]) => { found = sessions.find((session) => session.name === name); });
-        return found !== undefined;
-      }, `session ${name}`);
-      return found!;
+      const deadline = Date.now() + 5000;
+      for (let remaining = deadline - Date.now(); remaining > 0; remaining = deadline - Date.now()) {
+        const sessions = await planner.listSessions({ timeoutMs: remaining });
+        const found = sessions.find((session) => session.name === name);
+        if (found) return found;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error(`Timed out waiting for session ${name}`);
     },
     cleanup: async () => {
       await planner.disconnect().catch(() => undefined);
-      broker.kill("SIGTERM");
-      await once(broker, "exit").catch(() => undefined);
+      await stopBroker();
     },
   };
 }
+
+test("Pi fixture polls the roster serially and propagates request failures", async () => {
+  const fixture = await setupFixture();
+  const { planner } = fixture;
+  try {
+    const roster = await planner.listSessions();
+    const expected = roster.find((session) => session.name === "planner");
+    assert.ok(expected);
+    let calls = 0;
+    planner.listSessions = async () => {
+      calls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      return roster;
+    };
+    assert.equal((await fixture.waitForSession("planner")).id, expected.id);
+    assert.equal(calls, 1);
+
+    const failure = new Error("roster probe failed");
+    planner.listSessions = async () => { throw failure; };
+    await assert.rejects(fixture.waitForSession("planner"), (error) => error === failure);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("Pi fixture cleanup completes after its broker has already exited", async () => {
+  const fixture = await setupFixture();
+  const pid = Number(readFileSync(path.join(runtimeAgentDir, "intercom", "broker.pid"), "utf8"));
+  assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid);
+  process.kill(pid, "SIGTERM");
+  await waitFor(() => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+      throw error;
+    }
+  }, "broker process exit");
+
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const pending = new Promise<string>((resolve) => { watchdog = setTimeout(() => resolve("pending"), 250); });
+    assert.equal(await Promise.race([fixture.cleanup().then(() => "complete"), pending]), "complete");
+  } finally {
+    clearTimeout(watchdog);
+  }
+});
 
 function statuses(fixture: Fixture, messageId: string): string[] {
   return (fixture.receipts.get(messageId) ?? []).map((entry) => entry.split(":")[0]!);

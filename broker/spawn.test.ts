@@ -74,6 +74,18 @@ test("getBrokerLaunchSpec runs a custom broker command directly", () => {
   assert.equal(spec.captureStartupStderr, false);
 });
 
+test("getBrokerLaunchSpec rejects Windows batch wrappers before spawning", () => {
+  for (const command of ["npx.cmd", "C:\\custom broker\\launch.BAT"]) {
+    assert.throws(
+      () => getBrokerLaunchSpec("C:/repo/broker.ts", command, [], undefined, undefined, "win32"),
+      { code: "E_BROKER_EXECUTABLE_REQUIRED" },
+    );
+    assert.equal(getBrokerLaunchSpec("/repo/broker.ts", command, [], undefined, undefined, "linux").command, command);
+  }
+  assert.equal(getBrokerLaunchSpec("C:/repo/broker.ts", "bun.exe", [], undefined, undefined, "win32").command, "bun.exe");
+  assert.equal(getBrokerLaunchSpec("C:/repo/broker.ts", "npx", ["--no-install", "tsx"], undefined, "C:/node.exe", "win32").command, "C:/node.exe");
+});
+
 test("getBrokerSpawnOptions uses the runtime directory instead of the package directory", () => {
   const options = getBrokerSpawnOptions();
   assert.equal(options.windowsHide, true);

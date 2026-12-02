@@ -4,13 +4,12 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { EventEmitter, once } from "node:events";
+import { Socket } from "node:net";
 import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Component, TuiMouseEvent } from "@earendil-works/pi-tui";
 import type { MessageRenderer } from "@earendil-works/pi-coding-agent";
-import { InlineMessageComponent } from "./ui/inline-message.ts";
-import { ReplyTracker } from "./reply-tracker.ts";
-import { MAX_FRAME_BYTES } from "./broker/framing.ts";
+import { createMessageReader, encodeFrame, MAX_FRAME_BYTES, writeMessage } from "./broker/framing.ts";
 import type { BrokerMessage, ClientMessage, Message, SessionInfo } from "./types.ts";
 import type { SendResult } from "./broker/client.ts";
 import {
@@ -36,12 +35,15 @@ const childEnvKeys = [
   "PI_SUBAGENT_SUPERVISOR_CHANNEL_DIR",
 ] as const;
 const sharedHomeDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-home-"));
+const fixtureAgentDir = path.join(sharedHomeDir, ".pi", "agent");
 const previousHome = process.env.HOME;
 const previousUserProfile = process.env.USERPROFILE;
+const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 const previousHerdrPaneId = process.env.HERDR_PANE_ID;
 const previousHcTerminalId = process.env.HC_TERMINAL_ID;
 process.env.HOME = sharedHomeDir;
 process.env.USERPROFILE = sharedHomeDir;
+process.env.PI_CODING_AGENT_DIR = fixtureAgentDir;
 // Synthetic extension harnesses are not running in the parent test runner's
 // Herdr pane or Herdr app terminal. Individual Herdr integration cases register an explicit pane id.
 delete process.env.HERDR_PANE_ID;
@@ -50,9 +52,13 @@ const { IntercomClient, IntercomSessionHeldError } = await import("./broker/clie
 const { getTsxLoaderPath } = await import("./broker/spawn.ts");
 const tsxImportArgs = ["--import", pathToFileURL(getTsxLoaderPath()).href];
 const { getAskTimeoutMs, getConfigPath } = await import("./config.ts");
+const { ReplyTracker } = await import("./reply-tracker.ts");
+const { InlineMessageComponent } = await import("./ui/inline-message.ts");
 process.on("exit", () => {
   process.env.HOME = previousHome;
   process.env.USERPROFILE = previousUserProfile;
+  if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
   if (previousHerdrPaneId === undefined) delete process.env.HERDR_PANE_ID;
   else process.env.HERDR_PANE_ID = previousHerdrPaneId;
   if (previousHcTerminalId === undefined) delete process.env.HC_TERMINAL_ID;
@@ -87,6 +93,10 @@ async function withEnv<T>(name: string, value: string | undefined, fn: () => T |
 
 function withIntercomScope<T>(scopeId: string | undefined, fn: () => T | Promise<T>): Promise<T> {
   return withEnv("PI_INTERCOM_SCOPE_ID", scopeId, fn);
+}
+
+function fixtureChildEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, HOME: sharedHomeDir, USERPROFILE: sharedHomeDir, PI_CODING_AGENT_DIR: fixtureAgentDir };
 }
 
 async function waitForBrokerReady(broker: ChildProcess): Promise<void> {
@@ -287,21 +297,7 @@ function createExtensionHarness(sessionName: string | (() => string) = "child-wo
 async function connectRawRegistered(sessionId: string, name: string, sessionOverrides: Record<string, unknown> = {}) {
   const net = await import("node:net");
   const { getBrokerSocketPath } = await import("./broker/paths.ts");
-  const { createMessageReader, writeMessage } = await import("./broker/framing.ts");
-  const socket = net.connect(getBrokerSocketPath());
-  await once(socket, "connect");
-  const registered = new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error("Raw register timed out")), 2000);
-    const reader = createMessageReader((msg) => {
-      if (typeof msg === "object" && msg !== null && "type" in msg && msg.type === "registered") {
-        clearTimeout(timeout);
-        socket.off("data", reader);
-        resolve();
-      }
-    }, reject);
-    socket.on("data", reader);
-  });
-  writeMessage(socket, {
+  const frame = encodeFrame({
     type: "register",
     sessionId,
     session: {
@@ -314,8 +310,54 @@ async function connectRawRegistered(sessionId: string, name: string, sessionOver
       ...sessionOverrides,
     },
   });
-  await registered;
-  return { socket, writeMessage };
+  const socket = net.connect(getBrokerSocketPath());
+  try {
+    // Node queues the write until connect, so the bounded wait covers connect and registration.
+    socket.write(frame);
+    const response = await waitForRawFrame(socket, ["registered", "error"]);
+    if (response.type !== "registered") throw new Error("Broker refused raw registration", { cause: response });
+    return { socket, writeMessage };
+  } catch (error) {
+    socket.destroy();
+    throw error;
+  }
+}
+
+for (const response of ["malformed", "silent"] as const) {
+  test(`connectRawRegistered closes its socket after a ${response} registration response`, async () => {
+    const net = await import("node:net");
+    const { getBrokerSocketPath } = await import("./broker/paths.ts");
+    const agentDir = mkdtempSync(path.join(tmpdir(), "pi-raw-"));
+    let peer: Socket | undefined;
+    let peerClosed: Promise<unknown> | undefined;
+    const server = net.createServer((socket) => {
+      peer = socket;
+      peerClosed = once(socket, "close");
+      socket.once("data", () => {
+        if (response === "malformed") socket.write(Buffer.from([0, 0, 0, 1, 0xff]));
+      });
+    });
+    try {
+      await withEnv("PI_CODING_AGENT_DIR", agentDir, async () => {
+        mkdirSync(path.join(agentDir, "intercom"));
+        server.listen(getBrokerSocketPath());
+        await once(server, "listening");
+        await assert.rejects(connectRawRegistered("failed-registration", "failed-registration"));
+        assert.ok(peerClosed);
+        let watchdog: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const stillOpen = new Promise<boolean>((resolve) => { watchdog = setTimeout(() => resolve(false), 250); });
+          assert.equal(await Promise.race([peerClosed.then(() => true), stillOpen]), true);
+        } finally {
+          clearTimeout(watchdog);
+        }
+      });
+    } finally {
+      peer?.destroy();
+      if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(agentDir, { recursive: true, force: true });
+    }
+  });
 }
 
 test("opt-in TCP broker requires endpoint state and evicts silent clients", { concurrency: false }, async () => {
@@ -474,7 +516,7 @@ async function setupClients(brokerPreload?: string) {
   const preloadArgs = brokerPreload ? ["--import", pathToFileURL(brokerPreload).href] : [];
   const broker = spawn(process.execPath, [...tsxImportArgs, ...preloadArgs, path.join(repoDir, "broker", "broker.ts")], {
     cwd: repoDir,
-    env: { ...process.env, HOME: sharedHomeDir, USERPROFILE: sharedHomeDir },
+    env: fixtureChildEnv(),
     stdio: ["ignore", "pipe", "pipe"],
   });
 
@@ -520,6 +562,22 @@ async function setupClients(brokerPreload?: string) {
     throw error;
   }
 }
+
+test("integration fixture keeps config and broker state in its own agent directory", { concurrency: false }, async () => {
+  const intercomDir = path.join(fixtureAgentDir, "intercom");
+  await withIntercomConfig({ status: "isolated fixture" }, async () => {
+    const { cleanup } = await setupClients();
+    try {
+      const configPath = path.join(intercomDir, "config.json");
+      assert.deepEqual({ configPath: getConfigPath(), brokerPidExists: existsSync(path.join(intercomDir, "broker.pid")) }, {
+        configPath, brokerPidExists: true,
+      });
+      assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), { status: "isolated fixture" });
+    } finally {
+      await cleanup();
+    }
+  });
+});
 
 async function connectClientWithScope(client: InstanceType<typeof IntercomClient>, scopeId: string | undefined, sessionId: string, name: string): Promise<void> {
   await withIntercomScope(scopeId, () => client.connect({
@@ -587,7 +645,7 @@ async function waitForReplyMessage(messages: Message[], messageId: string, timeo
 }
 
 function pendingAskRecordPath(messageId: string): string {
-  return path.join(sharedHomeDir, ".pi", "agent", "intercom", "pending-asks", `${encodeURIComponent(messageId)}.json`);
+  return path.join(fixtureAgentDir, "intercom", "pending-asks", `${encodeURIComponent(messageId)}.json`);
 }
 
 function readPendingAskRecord(messageId: string): Record<string, unknown> {
@@ -832,7 +890,7 @@ test("a session refused for a held id stops retrying, tells the user once, and r
 test("broker scopes discovery, routing, mailbox, and presence", { concurrency: false }, async () => {
   const broker = spawn(process.execPath, [...tsxImportArgs, path.join(repoDir, "broker", "broker.ts")], {
     cwd: repoDir,
-    env: { ...process.env, HOME: sharedHomeDir, USERPROFILE: sharedHomeDir },
+    env: fixtureChildEnv(),
     stdio: ["ignore", "pipe", "pipe"],
   });
   const clients: Array<InstanceType<typeof IntercomClient>> = [];
@@ -913,7 +971,7 @@ test("broker scopes discovery, routing, mailbox, and presence", { concurrency: f
 test("broker stays up while its mailbox holds mail and exits once it is delivered", { concurrency: false }, async () => {
   const broker = spawn(process.execPath, [...tsxImportArgs, path.join(repoDir, "broker", "broker.ts")], {
     cwd: repoDir,
-    env: { ...process.env, HOME: sharedHomeDir, USERPROFILE: sharedHomeDir },
+    env: fixtureChildEnv(),
     stdio: ["ignore", "pipe", "pipe"],
   });
   const exited = once(broker, "exit");
@@ -1045,21 +1103,83 @@ test("client re-resolves a rebound exact target once with the same message id", 
   }
 });
 
+function waitForRawFrame(socket: Socket, types: string[], timeoutMs = 2000): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const expected = types.join(" or ");
+    const cleanup = () => {
+      clearTimeout(timeout);
+      socket.off("data", reader);
+      socket.off("close", onClose);
+      socket.off("error", onError);
+    };
+    const onError = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    const onClose = () => onError(new Error(`Raw socket closed before ${expected}`));
+    const reader = createMessageReader((received) => {
+      if (typeof received === "object" && received !== null && "type" in received && typeof received.type === "string" && types.includes(received.type)) {
+        cleanup();
+        resolve(received as Record<string, unknown>);
+      }
+    }, onError);
+    const timeout = setTimeout(() => onError(new Error(`Timed out waiting for raw ${expected} frame`)), timeoutMs);
+    socket.on("data", reader);
+    socket.once("close", onClose);
+    socket.once("error", onError);
+  });
+}
+
+function waitForRawClose(socket: Socket, timeoutMs = 2000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timeout);
+      socket.off("close", onClose);
+      socket.off("error", ignoreReset);
+    };
+    const onClose = () => {
+      cleanup();
+      resolve();
+    };
+    // A forced broker disconnect may reset the connection before close.
+    const ignoreReset = () => undefined;
+    const timeout = setTimeout(() => {
+      cleanup();
+      reject(new Error("Timed out waiting for raw socket close"));
+    }, timeoutMs);
+    socket.once("close", onClose);
+    socket.on("error", ignoreReset);
+  });
+}
+
+for (const [event, wait] of [
+  ["delivery frame", (socket: Socket) => waitForRawFrame(socket, ["delivery_failed"], 20)],
+  ["socket close", (socket: Socket) => waitForRawClose(socket, 20)],
+] as const) {
+  test(`raw fixture times out and cleans listeners waiting for ${event}`, async () => {
+    const socket = new Socket();
+    const events = ["data", "close", "error"];
+    const before = events.map((name) => socket.listenerCount(name));
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    try {
+      // A ref'ed watchdog makes a missing fixture deadline a normal assertion failure.
+      const pending = new Promise<string>((resolve) => { watchdog = setTimeout(() => resolve("pending"), 250); });
+      const result = await Promise.race([wait(socket).then(() => "fulfilled", () => "rejected"), pending]);
+      assert.equal(result, "rejected");
+      assert.deepEqual(events.map((name) => socket.listenerCount(name)), before);
+    } finally {
+      clearTimeout(watchdog);
+      socket.destroy();
+    }
+  });
+}
+
 test("broker rejects malformed exact target fields instead of falling back to name routing", { concurrency: false }, async () => {
   const { orchestrator, cleanup } = await setupClients();
   const raw = await connectRawRegistered("malformed-exact-sender", "malformed-exact-sender");
-  const { createMessageReader } = await import("./broker/framing.ts");
 
   try {
-    const delivery = new Promise<Record<string, unknown>>((resolve, reject) => {
-      const reader = createMessageReader((received) => {
-        if (typeof received === "object" && received !== null && "type" in received && received.type === "delivery_failed") {
-          raw.socket.off("data", reader);
-          resolve(received as Record<string, unknown>);
-        }
-      }, reject);
-      raw.socket.on("data", reader);
-    });
+    const delivery = waitForRawFrame(raw.socket, ["delivery_failed"]);
     raw.writeMessage(raw.socket, {
       type: "send",
       to: orchestrator.sessionId,
@@ -1083,7 +1203,6 @@ test("broker rejects changed message content after a rebound exact-target failur
   const { planner, orchestrator, cleanup } = await setupClients();
   const raw = await connectRawRegistered("rebound-reuse-sender", "rebound-reuse-sender");
   const replacement = new IntercomClient();
-  const { createMessageReader } = await import("./broker/framing.ts");
 
   try {
     const targetId = orchestrator.sessionId!;
@@ -1096,15 +1215,7 @@ test("broker rejects changed message content after a rebound exact-target failur
       startedAt: Date.now(),
       lastActivity: Date.now(),
     }, targetId);
-    const receiveDelivery = () => new Promise<Record<string, unknown>>((resolve, reject) => {
-      const reader = createMessageReader((received) => {
-        if (typeof received === "object" && received !== null && "type" in received && (received.type === "delivered" || received.type === "delivery_failed")) {
-          raw.socket.off("data", reader);
-          resolve(received as Record<string, unknown>);
-        }
-      }, reject);
-      raw.socket.on("data", reader);
-    });
+    const receiveDelivery = () => waitForRawFrame(raw.socket, ["delivered", "delivery_failed"]);
     const send = (text: string) => raw.writeMessage(raw.socket, {
       type: "send",
       to: targetId,
@@ -1128,15 +1239,19 @@ test("broker rejects changed message content after a rebound exact-target failur
 
 test("broker reports socket delivery only after a receipt-promising receiver confirms it", { concurrency: false }, async () => {
   const { default: piIntercomExtension } = await import("./index.ts");
-  const { createMessageReader } = await import("./broker/framing.ts");
-  const { planner, orchestrator, cleanup } = await withEnv("PI_INTERCOM_RECEIPT_TIMEOUT_MS", "300", setupClients);
-  const silent = await connectRawRegistered("silent-receiver", "silent-receiver", { acknowledgesReceipts: true });
-  const closing = await connectRawRegistered("closing-receiver", "closing-receiver", { acknowledgesReceipts: true });
-  const sender = await connectRawRegistered("stalled-sender", "stalled-sender");
   const harness = createExtensionHarness("receipt-worker", { hasUI: true });
+  const rawSockets: Socket[] = [];
+  const register = async (...args: Parameters<typeof connectRawRegistered>) => {
+    const raw = await connectRawRegistered(...args);
+    rawSockets.push(raw.socket);
+    return raw;
+  };
   const outcome = ({ delivered, delivery, outcomeKnown, retryable, code }: SendResult) => ({ delivered, delivery, outcomeKnown, retryable, code });
-
+  const { planner, orchestrator, cleanup } = await withEnv("PI_INTERCOM_RECEIPT_TIMEOUT_MS", "300", setupClients);
   try {
+    const silent = await register("silent-receiver", "silent-receiver", { acknowledgesReceipts: true });
+    const closing = await register("closing-receiver", "closing-receiver", { acknowledgesReceipts: true });
+    const sender = await register("stalled-sender", "stalled-sender");
     assert.deepEqual(outcome(await planner.send("silent-receiver", { text: "never confirmed" })),
       { delivered: false, delivery: "unknown", outcomeKnown: false, retryable: true, code: "E_RECEIPT_TIMEOUT" });
     // An ask whose receipt timed out keeps its reply route, so a receiver that was only slow can still answer.
@@ -1180,9 +1295,12 @@ test("broker reports socket delivery only after a receipt-promising receiver con
     const injected = harness.sentMessages.filter((sent) => (sent.message.details as { message?: Message } | undefined)?.message?.id === "stalled-receipt");
     assert.equal(injected.length, 1);
   } finally {
-    await harness.emitLifecycle("session_shutdown");
-    for (const raw of [silent, closing, sender]) raw.socket.destroy();
-    await cleanup();
+    try {
+      await harness.emitLifecycle("session_shutdown");
+    } finally {
+      for (const socket of rawSockets) socket.destroy();
+      await cleanup();
+    }
   }
 });
 
@@ -1561,7 +1679,7 @@ test("broker removes a local client killed without disconnecting and queues its 
     setInterval(() => {}, 1000);
   `], {
     cwd: repoDir,
-    env: { ...process.env, HOME: sharedHomeDir, USERPROFILE: sharedHomeDir },
+    env: fixtureChildEnv(),
     stdio: ["ignore", "pipe", "pipe"],
   });
   try {
@@ -1924,8 +2042,7 @@ test("broker disconnects a connection that exceeds the local rate limit", { conc
   const raw = await connectRawRegistered("rate-limit-worker-id", "rate-limit-worker");
 
   try {
-    raw.socket.on("error", () => undefined);
-    const closed = once(raw.socket, "close");
+    const closed = waitForRawClose(raw.socket);
     for (let i = 0; i < 300; i += 1) {
       raw.writeMessage(raw.socket, { type: "list", requestId: `flood-${i}` });
     }
@@ -5214,7 +5331,7 @@ test("broker startup preserves pending ask temp files from live writers", { conc
       "Object.defineProperty(process, 'platform', { value: 'win32' }); import('./broker/broker.ts').catch((error) => { console.error(error); process.exit(1); });",
     ], {
       cwd: repoDir,
-      env: { ...process.env, PI_CODING_AGENT_DIR: path.dirname(path.dirname(askDir)), PI_INTERCOM_TRANSPORT: "tcp" },
+      env: { ...fixtureChildEnv(), PI_INTERCOM_TRANSPORT: "tcp" },
       stdio: ["ignore", "pipe", "pipe"],
     });
     await waitForBrokerReady(secondBroker);

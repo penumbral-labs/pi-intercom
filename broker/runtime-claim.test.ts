@@ -2,11 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import net from "node:net";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { execFile } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { assertNoLiveBroker } from "./runtime-claim.ts";
 import { createMessageReader, writeMessage } from "./framing.ts";
 import { INTERCOM_PROTOCOL_NAME, INTERCOM_PROTOCOL_VERSION } from "./paths.ts";
+import { getTsxLoaderPath } from "./spawn.ts";
 
 function endpointIn(directory: string): string {
   return process.platform === "win32"
@@ -14,7 +18,7 @@ function endpointIn(directory: string): string {
     : path.join(directory, "broker.sock");
 }
 
-function listenAsBroker(endpoint: string): Promise<net.Server> {
+function listenAsBroker(endpoint: string, version = INTERCOM_PROTOCOL_VERSION): Promise<net.Server> {
   const server = net.createServer((socket) => {
     socket.on("data", createMessageReader((message) => {
       const { requestId } = message as { requestId: string };
@@ -22,7 +26,7 @@ function listenAsBroker(endpoint: string): Promise<net.Server> {
         type: "health_ok",
         requestId,
         protocol: INTERCOM_PROTOCOL_NAME,
-        version: INTERCOM_PROTOCOL_VERSION,
+        version,
       });
     }, () => socket.destroy()));
   });
@@ -82,7 +86,32 @@ test("broker startup ignores a PID that now belongs to a process without the bro
   }
 });
 
-test("broker startup ignores a live PID whose endpoint is owned by something that is not a broker", async () => {
+test("broker process leaves a live incompatible Unix endpoint and PID file untouched", { skip: process.platform === "win32" }, async () => {
+  const agentDir = mkdtempSync(path.join(tmpdir(), "pi-claim-"));
+  const directory = path.join(agentDir, "intercom");
+  const pidPath = path.join(directory, "broker.pid");
+  const endpoint = endpointIn(directory);
+  mkdirSync(directory);
+  const server = await listenAsBroker(endpoint, INTERCOM_PROTOCOL_VERSION + 1);
+  try {
+    const pidRecord = `${process.pid}\n`;
+    writeFileSync(pidPath, pidRecord);
+    const before = statSync(endpoint);
+    await assert.rejects(promisify(execFile)(process.execPath, [
+      "--import", pathToFileURL(getTsxLoaderPath()).href, fileURLToPath(new URL("./broker.ts", import.meta.url)),
+    ], {
+      env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+      timeout: 2_000,
+    }), { code: 1 });
+    assert.equal(readFileSync(pidPath, "utf8"), pidRecord);
+    assert.equal(statSync(endpoint).ino, before.ino);
+  } finally {
+    await closeServer(server);
+    rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test("broker startup refuses an occupied endpoint that closes without replying even without a PID record", async () => {
   const directory = mkdtempSync(path.join(tmpdir(), "pi-intercom-runtime-"));
   const pidPath = path.join(directory, "broker.pid");
   const endpoint = endpointIn(directory);
@@ -92,8 +121,7 @@ test("broker startup ignores a live PID whose endpoint is owned by something tha
   });
   await new Promise<void>((resolve) => impostor.listen(endpoint, resolve));
   try {
-    writeFileSync(pidPath, `${process.pid}\n`);
-    await assert.doesNotReject(assertNoLiveBroker(pidPath, () => endpoint));
+    await assert.rejects(assertNoLiveBroker(pidPath, () => endpoint), { code: "E_BROKER_ENDPOINT_OCCUPIED" });
   } finally {
     await closeServer(impostor);
     rmSync(directory, { recursive: true, force: true });

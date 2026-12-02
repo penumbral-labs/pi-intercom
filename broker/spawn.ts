@@ -73,6 +73,7 @@ export function getBrokerLaunchSpec(
   brokerArgs: string[],
   extensionDir: string = EXTENSION_DIR,
   nodePath: string = process.execPath,
+  platform: NodeJS.Platform = process.platform,
 ): BrokerLaunchSpec {
   if (usesDefaultBrokerCommand(brokerCommand, brokerArgs)) {
     // Load tsx in the broker process itself. The tsx CLI would re-spawn Node
@@ -83,6 +84,12 @@ export function getBrokerLaunchSpec(
       args: ["--import", pathToFileURL(getTsxLoaderPath(extensionDir)).href, brokerPath],
       captureStartupStderr: true,
     };
+  }
+
+  if (platform === "win32" && /\.(?:cmd|bat)$/i.test(brokerCommand)) {
+    throw Object.assign(new Error("Custom brokerCommand on Windows must name an executable, not a .cmd or .bat script"), {
+      code: "E_BROKER_EXECUTABLE_REQUIRED",
+    });
   }
 
   return {
@@ -213,35 +220,40 @@ function connectToBrokerTarget(target: BrokerConnectTarget): net.Socket {
     : net.connect({ host: target.host, port: target.port });
 }
 
-type EndpointState = "broker" | "absent" | "unresponsive";
+type EndpointState = "broker" | "absent" | "occupied" | "unresponsive";
 
-/**
- * "absent": nothing listens, or whatever owns the endpoint closed or answered without a broker
- * health reply. "unresponsive": connected but silent for 1s, or failed in an unexpected way.
- */
+/** Only a missing or refused connection is absent; an incompatible peer still owns its endpoint. */
 export function probeBrokerEndpoint(target: BrokerConnectTarget): Promise<EndpointState> {
   return new Promise((resolve) => {
     const socket = connectToBrokerTarget(target);
     const requestId = randomUUID();
+    let connected = false;
+    let settled = false;
     const finish = (state: EndpointState) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timeout);
       socket.destroy();
       resolve(state);
     };
-    socket.on("connect", () => writeMessage(socket, {
-      type: "health",
-      requestId,
-      ...(typeof target === "string" || !target.stateId ? {} : { stateId: target.stateId }),
-    }));
-    socket.on("data", createMessageReader(
-      (message) => finish(isBrokerHealthOkMessage(message, requestId) ? "broker" : "absent"),
-      () => finish("absent"),
-    ));
-    socket.on("error", (error) => {
-      const code = (error as NodeJS.ErrnoException).code;
-      finish(code === "ENOENT" || code === "ECONNREFUSED" ? "absent" : "unresponsive");
+    socket.once("connect", () => {
+      connected = true;
+      writeMessage(socket, {
+        type: "health",
+        requestId,
+        ...(typeof target === "string" || !target.stateId ? {} : { stateId: target.stateId }),
+      });
     });
-    socket.on("close", () => finish("absent"));
+    socket.on("data", createMessageReader(
+      (message) => finish(isBrokerHealthOkMessage(message, requestId) ? "broker" : "occupied"),
+      () => finish("occupied"),
+    ));
+    socket.once("error", (error: NodeJS.ErrnoException) => {
+      if (connected) finish("occupied");
+      else if (error.code === "ENOENT" || error.code === "ECONNREFUSED") finish("absent");
+      else finish("unresponsive");
+    });
+    socket.once("close", () => finish(connected ? "occupied" : "unresponsive"));
     const timeout = setTimeout(() => finish("unresponsive"), 1000);
   });
 }
