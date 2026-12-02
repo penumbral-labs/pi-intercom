@@ -2,6 +2,15 @@
 
 All notable changes to the `pi-intercom` extension will be documented in this file.
 
+## Penumbral Labs fork on upstream 0.19.0
+
+- Acknowledge but do not inject replies to cancelled or timed-out asks, including supervisor asks.
+- Use the pi-subagents 0.90.0 event contract to detach foreground children for Intercom coordination when a route is available. The installed parallel runner does not expose a detach route; real parallel detach needs a pi-subagents follow-up.
+- Keep Intercom's supervisor fallback when the legacy native-channel metadata is incomplete or its child index is malformed. Keep local relays inactive while Intercom is disabled or stopped, and restore delivery and acknowledgements on restart.
+- Cap open asks at 16 per sender and 512 globally, reject duplicate pending ask IDs, and allow one receipt-proven reply-and-ask handoff per slot at the global cap. During handoffs the broker can temporarily hold up to twice the live global cap (1,024 records). Pending-ask files left on disk after a restart are bounded by TTL, not by the ask cap.
+- Enforce the frame size limit on output; refuse oversized broker-wrapped messages without disconnecting peers or leaving an open ask. Prevent oversized presence broadcasts and list responses from disrupting live connections.
+- Disambiguate Windows named pipes across agent directories and reject ask timeouts above Node's maximum timer delay.
+
 ## [Unreleased]
 
 ## [0.19.0] - 2026-11-23
