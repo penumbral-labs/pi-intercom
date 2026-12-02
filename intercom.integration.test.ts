@@ -11,7 +11,7 @@ import type { MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { InlineMessageComponent } from "./ui/inline-message.ts";
 import { ReplyTracker } from "./reply-tracker.ts";
 import { MAX_FRAME_BYTES } from "./broker/framing.ts";
-import type { BrokerMessage, Message, SessionInfo } from "./types.ts";
+import type { BrokerMessage, ClientMessage, Message, SessionInfo } from "./types.ts";
 import type { SendResult } from "./broker/client.ts";
 import {
   INTERCOM_EXTENSION_REGISTER_EVENT,
@@ -1179,6 +1179,125 @@ test("broker reports socket delivery only after a receipt-promising receiver con
     for (const raw of [silent, closing, sender]) raw.socket.destroy();
     await cleanup();
   }
+});
+
+const legacyBrokerMissingReason = "Session not found";
+const legacyBrokerReply = "The legacy peer answered";
+
+async function withFeaturelessBroker(run: (peer: SessionInfo, frameTypes: string[]) => Promise<void>): Promise<void> {
+  const net = await import("node:net");
+  const { getBrokerSocketPath, getIntercomDirPath } = await import("./broker/paths.ts");
+  const { createMessageReader, writeMessage } = await import("./broker/framing.ts");
+  const peer: SessionInfo = {
+    id: "legacy-peer", name: "legacy-peer", cwd: repoDir, model: "test-model",
+    pid: process.pid, startedAt: Date.now(), lastActivity: Date.now(),
+  };
+  const frameTypes: string[] = [];
+  const sockets = new Set<import("node:net").Socket>();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    socket.on("data", createMessageReader((frame) => {
+      const request = frame as ClientMessage | { type: "health"; requestId: string };
+      frameTypes.push(request.type);
+      // Match the pre-upgrade fork broker's registration, send results, and unknown-frame handling.
+      switch (request.type) {
+        case "health":
+          writeMessage(socket, { type: "health_ok", requestId: request.requestId, protocol: "pi-intercom", version: 1 });
+          break;
+        case "register":
+          writeMessage(socket, { type: "registered", sessionId: request.sessionId ?? "legacy-client" });
+          break;
+        case "list":
+          writeMessage(socket, { type: "sessions", requestId: request.requestId, sessions: [peer] });
+          break;
+        case "send": {
+          const { id: messageId, expectsReply } = request.message;
+          if (request.to !== peer.id) {
+            writeMessage(socket, { type: "delivery_failed", messageId, reason: legacyBrokerMissingReason });
+            break;
+          }
+          writeMessage(socket, { type: "delivered", messageId });
+          if (expectsReply) {
+            writeMessage(socket, { type: "message", from: peer, message: {
+              id: "legacy-reply", replyTo: messageId, timestamp: Date.now(), content: { text: legacyBrokerReply },
+            } });
+          }
+          break;
+        }
+        case "unregister":
+        case "presence":
+        case "cancel_ask":
+          break;
+        default:
+          socket.destroy();
+      }
+    }, () => socket.destroy()));
+  });
+  mkdirSync(getIntercomDirPath(), { recursive: true });
+  server.listen(getBrokerSocketPath());
+  await once(server, "listening");
+  try {
+    await run(peer, frameTypes);
+  } finally {
+    const closed = once(server, "close");
+    server.close();
+    for (const socket of sockets) socket.destroy();
+    await closed;
+  }
+}
+
+for (const delivered of [true, false]) {
+  test(`IntercomClient settles a ${delivered ? "delivered" : "failed"} send on a featureless broker`, { concurrency: false }, async () => {
+    await withFeaturelessBroker(async (peer) => {
+      const client = new IntercomClient();
+      try {
+        await connectClientWithScope(client, undefined, "legacy-sender", "legacy-sender");
+        const id = "legacy-send";
+        const result = await client.send(delivered ? peer.id : "missing-peer", { messageId: id, text: "Legacy send" });
+        assert.deepEqual(result, {
+          id, delivered, delivery: delivered ? "socket_delivered" : "failed", retryable: false, outcomeKnown: true,
+          ...(delivered ? {} : { reason: legacyBrokerMissingReason }),
+        });
+      } finally {
+        await client.disconnect();
+      }
+    });
+  });
+}
+
+test("intercom ask resolves on a featureless broker", { concurrency: false }, async () => {
+  await withFeaturelessBroker(async (peer) => {
+    const { default: piIntercomExtension } = await import("./index.ts");
+    const harness = createExtensionHarness("legacy-asker");
+    try {
+      piIntercomExtension(harness.pi as never);
+      await harness.emitLifecycle("session_start");
+      const tool = harness.tools.find(candidate => candidate.name === "intercom")!;
+      const result = await tool.execute("legacy-ask", { action: "ask", to: peer.id, message: "Can you reply?" }, new AbortController().signal, undefined, harness.ctx);
+      assert.equal(result.details?.recipientLabel, peer.name, result.content[0]?.text);
+      assert.ok(result.content[0]?.text.includes(legacyBrokerReply));
+    } finally {
+      await harness.emitLifecycle("session_shutdown");
+    }
+  });
+});
+
+test("IntercomClient refuses cancelMessage without writing a frame on a featureless broker", { concurrency: false }, async () => {
+  await withFeaturelessBroker(async (peer, frameTypes) => {
+    const client = new IntercomClient();
+    try {
+      await connectClientWithScope(client, undefined, "legacy-sender", "legacy-sender");
+      const frameCount = frameTypes.length;
+      const { delivered, code } = await client.cancelMessage("legacy-cancel");
+      assert.deepEqual({ delivered, code }, { delivered: false, code: "E_CANCEL_UNSUPPORTED" });
+      // The round trip flushes any earlier writes and proves the broker kept the connection open.
+      assert.deepEqual(await client.listSessions(), [peer]);
+      assert.deepEqual(frameTypes.slice(frameCount), ["list"]);
+    } finally {
+      await client.disconnect();
+    }
+  });
 });
 
 test("IntercomClient settles an in-flight send and cancellation of the same message independently", { concurrency: false }, async () => {

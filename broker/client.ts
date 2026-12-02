@@ -111,8 +111,8 @@ export class IntercomClient extends EventEmitter {
   }
 
   private takePendingDeliveryResult(messageId: string, delivery: DeliveryDetails["delivery"]): PendingDeliveryResult | undefined {
-    // v0.19 brokers attach delivery state to send results, but not to cancel acknowledgements or refusals.
-    const pendingResults = delivery === undefined ? this.pendingCancels : this.pendingSends;
+    // Exact-send brokers attach delivery state to send results only. Older brokers return bare send results.
+    const pendingResults = delivery === undefined && this.supportsFeature(EXACT_SEND_FEATURE) ? this.pendingCancels : this.pendingSends;
     const pending = pendingResults.get(messageId);
     pendingResults.delete(messageId);
     return pending;
@@ -737,6 +737,12 @@ export class IntercomClient extends EventEmitter {
       socket = this.requireActiveSocket();
     } catch (error) {
       return Promise.reject(toError(error));
+    }
+    if (!this.supportsFeature(EXACT_SEND_FEATURE)) {
+      return Promise.resolve({
+        id: messageId, delivered: false, delivery: "failed", retryable: false, outcomeKnown: true,
+        code: "E_CANCEL_UNSUPPORTED", reason: "The connected broker does not support message cancellation",
+      });
     }
     if (this.pendingCancels.has(messageId)) {
       return Promise.resolve({
