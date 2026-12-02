@@ -18,7 +18,7 @@ import {
 } from "./paths.ts";
 import { getAskTimeoutMs } from "../config.ts";
 import { sameCwd } from "../cwd.ts";
-import { EXACT_SEND_FEATURE, EXTENSION_BUS_FEATURE, SESSION_HELD_ERROR_CODE } from "../types.ts";
+import { EXACT_ID_SEND_FEATURE, EXACT_SEND_FEATURE, EXTENSION_BUS_FEATURE, MAX_EXTENSIONS_PER_SESSION, SESSION_HELD_ERROR_CODE } from "../types.ts";
 import type { DeliveryState, SessionInfo, Message, BrokerMessage, ExtensionCapability, MessageControl, MessageReceiptStatus } from "../types.ts";
 import { ExtensionStateManager } from "./extension-state.ts";
 import { assertNoLiveBroker } from "./runtime-claim.ts";
@@ -34,7 +34,7 @@ const PORT_PATH = getBrokerPortFilePath(INTERCOM_DIR);
 const PENDING_ASKS_DIR = join(INTERCOM_DIR, "pending-asks");
 const PENDING_ASK_TEMP_NAME = /^\.tmp\.([1-9]\d*)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const BROKER_STATE_ID = randomUUID();
-const BROKER_FEATURES = [EXTENSION_BUS_FEATURE, EXACT_SEND_FEATURE];
+const BROKER_FEATURES = [EXTENSION_BUS_FEATURE, EXACT_SEND_FEATURE, EXACT_ID_SEND_FEATURE];
 const MAX_SESSIONS = 128;
 const MAX_PENDING_ASK_EDGES_PER_SESSION = 16;
 const MAX_PENDING_ASK_EDGES = MAX_SESSIONS * 4;
@@ -43,7 +43,6 @@ const REGISTRATION_TIMEOUT_MS = 1000;
 const RATE_LIMIT_CAPACITY = 240;
 const RATE_LIMIT_REFILL_PER_SECOND = 120;
 const PRESENCE_HEARTBEAT_MS = 1000;
-const MAX_EXTENSIONS_PER_SESSION = 32;
 const MAX_EXTENSION_MESSAGE_BYTES = 16 * 1024;
 const MAX_EXTENSION_STATE_BYTES = 64 * 1024;
 const MESSAGE_RECEIPT_ROUTE_RETENTION_MS = 60 * 60 * 1000;
@@ -801,7 +800,12 @@ class IntercomBroker {
         // An exact ID of a disconnected session wins over a live name or ID
         // prefix, including a live session the client pinned: the client cannot
         // see disconnected sessions.
-        const disconnectedTargets = this.findDisconnectedSessions(clientMessage.to, fromSession.scopeId);
+        const exactId = clientMessage.exactId === true;
+        if (exactId && hasTargetId && clientMessage.targetId !== clientMessage.to) {
+          this.writeDeliveryFailure(socket, message.id, "Pinned target does not match the requested ID", "E_INVALID_TARGET");
+          break;
+        }
+        const disconnectedTargets = this.findDisconnectedSessions(clientMessage.to, fromSession.scopeId, exactId);
         const disconnectedExact = disconnectedTargets.some((session) => session.info.id === clientMessage.to);
         if (hasTargetId && hasTargetEpoch && !disconnectedExact) {
           const targetId = clientMessage.targetId as string;
@@ -824,7 +828,7 @@ class IntercomBroker {
           clientMessage.to = targetId;
         }
 
-        const targets = disconnectedExact ? [] : this.findSessions(clientMessage.to, fromSession.scopeId);
+        const targets = disconnectedExact ? [] : this.findSessions(clientMessage.to, fromSession.scopeId, exactId);
         if (targets.length === 1) {
           const target = targets[0];
           const fingerprint = messageDeliveryFingerprint(message, target.info.id);
@@ -1641,11 +1645,9 @@ class IntercomBroker {
     }
   }
 
-  private findSessions(nameOrId: string, scopeId: string | undefined): ConnectedSession[] {
+  private findSessions(nameOrId: string, scopeId: string | undefined, exactId: boolean): ConnectedSession[] {
     const byId = this.sessions.get(scopedSessionKey(scopeId, nameOrId));
-    if (byId) {
-      return [byId];
-    }
+    if (byId || exactId) return byId ? [byId] : [];
 
     const lowerName = nameOrId.toLowerCase();
     const byName = Array.from(this.sessions.values()).filter(session => sameScope(session.scopeId, scopeId) && session.info.name?.toLowerCase() === lowerName);
@@ -1658,12 +1660,10 @@ class IntercomBroker {
       .map(([, session]) => session);
   }
 
-  private findDisconnectedSessions(nameOrId: string, scopeId: string | undefined): DisconnectedSession[] {
+  private findDisconnectedSessions(nameOrId: string, scopeId: string | undefined, exactId: boolean): DisconnectedSession[] {
     this.pruneDisconnectedSessions();
     const byId = this.disconnectedSessions.get(scopedSessionKey(scopeId, nameOrId));
-    if (byId) {
-      return [byId];
-    }
+    if (byId || exactId) return byId ? [byId] : [];
 
     const lowerName = nameOrId.toLowerCase();
     const byName = Array.from(this.disconnectedSessions.values()).filter(session => sameScope(session.scopeId, scopeId) && session.info.name?.toLowerCase() === lowerName);

@@ -95,8 +95,10 @@ export class ReplyTracker {
       if (!target) {
         throw new Error(`No pending ask with message ID "${options.replyTo}". ${FIND_ASK_HINT}`);
       }
-      if (options.to && !matchesPendingSender(target, options.to)) {
-        throw new Error(`Pending ask "${options.replyTo}" is not from "${options.to}"`);
+      const to = options.to;
+      if (to && (!matchesPendingSender(target, to)
+        || (target.from.id !== to && [...this.pendingAsks.values()].some((context) => context.from.id === to)))) {
+        throw new Error(`Pending ask "${options.replyTo}" is not from "${to}"`);
       }
       return target;
     }

@@ -147,6 +147,16 @@ test("replyTo resolves the exact pending ask", () => {
   assert.throws(() => tracker.resolveReplyTarget({ to: "planner", replyTo: "ask-2" }, 1002), /is not from/);
 });
 
+test("replyTo cannot override a conflicting exact sender ID (PR5-CR-24)", () => {
+  const tracker = new ReplyTracker();
+  tracker.recordIncomingMessage(createSession("worker", "first"), createMessage("ask-1", "First"), 1000);
+  tracker.recordIncomingMessage(createSession("worker-2", "worker"), createMessage("ask-2", "Second"), 1000);
+
+  assert.throws(() => tracker.resolveReplyTarget({ to: "worker", replyTo: "ask-2" }, 1001));
+  assert.equal(tracker.resolveReplyTarget({ to: "worker", replyTo: "ask-1" }, 1001).from.id, "worker");
+  assert.equal(tracker.resolveReplyTarget({ to: "work", replyTo: "ask-2" }, 1001).from.id, "worker-2");
+});
+
 test("reply errors when no context and no pending asks", () => {
   const tracker = new ReplyTracker();
 

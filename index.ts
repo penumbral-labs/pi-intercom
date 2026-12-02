@@ -10,7 +10,7 @@ import { HandoverPicker, type HandoverPickerResult, type RemoteSessionLister } f
 import { ComposeOverlay, type ComposeResult } from "./ui/compose.ts";
 import { InlineMessageComponent } from "./ui/inline-message.ts";
 import { getAskTimeoutMs, getIntercomScopeId, loadConfig, setIntercomScopeId, type IntercomConfig, type ToolExposure } from "./config.ts";
-import { EXTENSION_BUS_FEATURE } from "./types.ts";
+import { EXTENSION_BUS_FEATURE, MAX_EXTENSIONS_PER_SESSION } from "./types.ts";
 import type { Attachment, BrokerMessage, Message, MessageControl, MessageReceiptStatus, SessionInfo, SessionRegistration } from "./types.ts";
 import {
   INTERCOM_EXTENSION_REGISTER_EVENT,
@@ -78,6 +78,7 @@ interface InboundMessageEntry {
   message: Message;
   replyCommand?: string;
   bodyText: string;
+  receiptClient?: IntercomClient;
 }
 
 interface DeliveryTarget {
@@ -563,7 +564,12 @@ function sessionIdPrefixes(sessions: SessionInfo[]): Map<string, string> {
     }
     const minimumLength = Math.max(8, longestSharedPrefix + 1);
     const groupBoundary = session.id.indexOf("-", minimumLength);
-    const length = groupBoundary === -1 ? minimumLength : groupBoundary;
+    let length = groupBoundary === -1 ? minimumLength : groupBoundary;
+    // The prefix is already unique among IDs, but exact names win before ID prefixes.
+    while (length < session.id.length && sessions.some((other) => other.id !== session.id
+      && other.name?.toLowerCase() === session.id.slice(0, length).toLowerCase())) {
+      length += 1;
+    }
     prefixes.set(session.id, session.id.slice(0, length));
   }
   return prefixes;
@@ -778,14 +784,14 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
   function dropHeldInboundMessage(messageId: string, receipt: { status: MessageReceiptStatus; detail?: string }): boolean {
     const index = heldInboundMessages.findIndex((entry) => entry.message.id === messageId);
     if (index < 0) return false;
-    heldInboundMessages.splice(index, 1);
+    const [entry] = heldInboundMessages.splice(index, 1);
     if (heldInboundMessages.length === 0) clearHeldInboundTimer();
-    emitMessageReceipt(messageId, receipt.status, receipt.detail);
+    emitMessageReceipt(entry!.receiptClient, messageId, receipt.status, receipt.detail);
     return true;
   }
   function expireHeldInboundMessages(detail: string): void {
     for (const entry of heldInboundMessages.splice(0)) {
-      emitMessageReceipt(entry.message.id, "expired", detail);
+      emitMessageReceipt(entry.receiptClient, entry.message.id, "expired", detail);
     }
     clearHeldInboundTimer();
   }
@@ -850,7 +856,15 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
   const replyTracker = new ReplyTracker();
 
   const seenInboundMessages = new Map<string, number>();
-  const detachPendingMessages = new Map<string, Message>();
+  const detachPendingMessages = new Map<string, { receiptClient: IntercomClient; message: Message }>();
+  function discardIncomingWork(detail: string): void {
+    for (const { receiptClient, message } of detachPendingMessages.values()) {
+      emitMessageReceipt(receiptClient, message.id, "expired", detail);
+    }
+    detachPendingMessages.clear();
+    expireHeldInboundMessages(detail);
+    replyTracker.reset();
+  }
   const inboundMessageKey = (senderId: string, messageId: string) => `${senderId}\0${messageId}`;
   const latestOutboundReceipts = new Map<string, { status: MessageReceiptStatus; timestamp: number; detail?: string }>();
   const outboxRequestIds = new Set<string>();
@@ -877,9 +891,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     }
     return false;
   }
-  function emitMessageReceipt(messageId: string, status: MessageReceiptStatus, detail?: string): void {
+  function emitMessageReceipt(receiptClient: IntercomClient | undefined, messageId: string, status: MessageReceiptStatus, detail?: string): void {
     try {
-      client?.sendMessageReceipt({
+      receiptClient?.sendMessageReceipt({
         messageId,
         status,
         timestamp: Date.now(),
@@ -889,22 +903,22 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       // Receipts are diagnostics; message handling should not fail when the sender disconnects.
     }
   }
-  function handleMessageControl(from: SessionInfo, control: MessageControl): void {
+  function handleMessageControl(receiptClient: IntercomClient, from: SessionInfo, control: MessageControl): void {
     replyTracker.dismissPendingAsk(control.messageId);
     const supersededDetail = control.supersededBy ? `superseded by ${control.supersededBy}` : undefined;
     const receipt = control.action === "cancel"
       ? { status: "cancelled" as const, detail: "dropped before injection" }
       : { status: "superseded" as const, detail: supersededDetail };
     if (detachPendingMessages.delete(inboundMessageKey(from.id, control.messageId))) {
-      emitMessageReceipt(control.messageId, receipt.status, receipt.detail);
+      emitMessageReceipt(receiptClient, control.messageId, receipt.status, receipt.detail);
       return;
     }
     if (dropHeldInboundMessage(control.messageId, receipt)) return;
     if (control.action === "cancel") {
-      emitMessageReceipt(control.messageId, "cancellation_requested", "message may already be injected or processed");
+      emitMessageReceipt(receiptClient, control.messageId, "cancellation_requested", "message may already be injected or processed");
       return;
     }
-    emitMessageReceipt(control.messageId, "superseded", supersededDetail);
+    emitMessageReceipt(receiptClient, control.messageId, "superseded", supersededDetail);
   }
   function latestDeliveryState(messageId: string | null, fallback: string): string {
     if (!messageId) {
@@ -922,55 +936,54 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       if (!oldest.done) staleAsks.delete(oldest.value);
     }
   }
-  let replyWaiter: {
+  interface ReplyWaiter {
     from: string;
     replyTo: string;
+    promise: Promise<Message>;
     resolve: (message: Message) => void;
     reject: (error: Error) => void;
-  } | null = null;
-  function waitForReply(from: string, replyTo: string, signal?: AbortSignal, cancelOnAbort?: () => void, getDeliveryState: () => string = () => "unknown"): Promise<Message> {
-    if (replyWaiter) {
-      return Promise.reject(new Error("Already waiting for a reply"));
-    }
-    if (signal?.aborted) {
-      return Promise.reject(new Error("Cancelled"));
-    }
-    return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        recordStaleAsk(replyTo);
-        const timeoutDescription = askTimeoutMs % 60000 === 0 ? `${askTimeoutMs / 60000} minutes` : `${askTimeoutMs}ms`;
-        rejectReplyWaiter(new Error(`No reply from "${from}" for message ${replyTo} within ${timeoutDescription}. Last known delivery state: ${getDeliveryState()}. This waiter timeout is not cancellation; the delivered message may still be queued or actionable in the recipient session.`));
-      }, askTimeoutMs);
-      const cleanup = () => {
-        clearTimeout(timeout);
-        signal?.removeEventListener("abort", onAbort);
-        if (replyWaiter?.replyTo === replyTo) {
-          replyWaiter = null;
-        }
-      };
-      const onAbort = () => {
-        recordStaleAsk(replyTo);
-        cancelOnAbort?.();
-        cleanup();
-        reject(new Error("Cancelled"));
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
-      replyWaiter = {
-        from,
-        replyTo,
-        resolve: (message) => {
-          cleanup();
-          resolve(message);
-        },
-        reject: (error) => {
-          cleanup();
-          reject(error);
-        },
-      };
-    });
   }
-  function rejectReplyWaiter(error: Error): void {
-    replyWaiter?.reject(error);
+  interface ActiveAsk {
+    target: string;
+    waiter?: ReplyWaiter;
+    error?: Error;
+  }
+  let activeAsk: ActiveAsk | null = null;
+  function waitForReply(ask: ActiveAsk, from: string, replyTo: string, signal: AbortSignal | undefined, cancelOnAbort: () => void, getDeliveryState: () => string): ReplyWaiter {
+    const { promise, resolve, reject } = Promise.withResolvers<Message>();
+    const cleanup = () => {
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", onAbort);
+      if (ask.waiter === waiter) ask.waiter = undefined;
+    };
+    const waiter: ReplyWaiter = {
+      from,
+      replyTo,
+      promise,
+      resolve: (message) => { cleanup(); resolve(message); },
+      reject: (error) => { cleanup(); reject(error); },
+    };
+    const timeout = setTimeout(() => {
+      recordStaleAsk(replyTo);
+      const timeoutDescription = askTimeoutMs % 60000 === 0 ? `${askTimeoutMs / 60000} minutes` : `${askTimeoutMs}ms`;
+      ask.error = new Error(`No reply from "${from}" for message ${replyTo} within ${timeoutDescription}. Last known delivery state: ${getDeliveryState()}. This waiter timeout is not cancellation; the delivered message may still be queued or actionable in the recipient session.`);
+      waiter.reject(ask.error);
+    }, askTimeoutMs);
+    const onAbort = () => {
+      recordStaleAsk(replyTo);
+      cancelOnAbort();
+      waiter.reject(new Error("Cancelled"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    ask.waiter = waiter;
+    return waiter;
+  }
+  function rejectActiveAsk(error: Error): void {
+    const ask = activeAsk;
+    if (!ask) return;
+    activeAsk = null;
+    ask.error = error;
+    ask.waiter?.reject(error);
   }
   function clearReconnectTimer(): void {
     if (!reconnectTimer) {
@@ -1126,6 +1139,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     }
     if (localExtensions.has(registration.namespace)) {
       throw new Error(`Intercom extension namespace already registered: ${registration.namespace}`);
+    }
+    if (localExtensions.size >= MAX_EXTENSIONS_PER_SESSION) {
+      throw Object.assign(new Error(`Intercom supports at most ${MAX_EXTENSIONS_PER_SESSION} extension namespaces`), { code: "E_EXTENSION_LIMIT" });
     }
     const channel = createExtensionChannel(registration.namespace);
     localExtensions.set(registration.namespace, { registration, channel });
@@ -1284,13 +1300,13 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     });
     pi.events.emit(INTERCOM_OUTBOX_RESULT_EVENT, result);
   }
-  function settleOutboxRequest(requestId: string, status: IntercomOutboxResultStatus, options: {
+  function settleOutboxRequest(pending: PendingOutboxRequest, status: IntercomOutboxResultStatus, options: {
     code?: IntercomOutboxResultCode;
     detail?: string;
     messageId?: string;
   } = {}): boolean {
-    const pending = pendingOutboxRequests.get(requestId);
-    if (!pending) {
+    const requestId = pending.request.requestId;
+    if (pendingOutboxRequests.get(requestId) !== pending) {
       return false;
     }
     pendingOutboxRequests.delete(requestId);
@@ -1298,9 +1314,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     return true;
   }
   function failPendingOutboxRequests(generation: number, code: IntercomOutboxResultCode, detail: string): void {
-    for (const [requestId, pending] of [...pendingOutboxRequests]) {
+    for (const pending of [...pendingOutboxRequests.values()]) {
       if (pending.generation === generation) {
-        settleOutboxRequest(requestId, "failed", { code, detail });
+        settleOutboxRequest(pending, "failed", { code, detail });
       }
     }
   }
@@ -1351,16 +1367,17 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     outboxRequestIds.add(request.requestId);
 
     const outboxGeneration = runtimeGeneration;
-    pendingOutboxRequests.set(request.requestId, { generation: outboxGeneration, request: trace });
+    const pending: PendingOutboxRequest = { generation: outboxGeneration, request: trace };
+    pendingOutboxRequests.set(request.requestId, pending);
 
     void (async () => {
       const liveContext = getLiveContext(runtimeContext, outboxGeneration);
       if (!liveContext) {
-        settleOutboxRequest(request.requestId, "failed", { code: "session_unavailable", detail: "Intercom session is not active" });
+        settleOutboxRequest(pending, "failed", { code: "session_unavailable", detail: "Intercom session is not active" });
         return;
       }
       if (config.confirmSend && !liveContext.hasUI) {
-        settleOutboxRequest(request.requestId, "blocked", { code: "confirmation_unavailable", detail: "confirmSend is enabled but no UI is available" });
+        settleOutboxRequest(pending, "blocked", { code: "confirmation_unavailable", detail: "confirmSend is enabled but no UI is available" });
         return;
       }
 
@@ -1368,11 +1385,11 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       try {
         activeClient = await ensureConnected("background");
       } catch (error) {
-        settleOutboxRequest(request.requestId, "failed", { code: "session_unavailable", detail: getErrorMessage(error) });
+        settleOutboxRequest(pending, "failed", { code: "session_unavailable", detail: getErrorMessage(error) });
         return;
       }
       if (!getLiveContext(liveContext, outboxGeneration)) {
-        settleOutboxRequest(request.requestId, "failed", { code: "session_ended", detail: "Session ended before target resolution" });
+        settleOutboxRequest(pending, "failed", { code: "session_ended", detail: "Session ended before target resolution" });
         return;
       }
 
@@ -1381,21 +1398,21 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         const currentClientSessionId = activeClient.sessionId;
         const sessions = await activeClient.listSessions();
         if (!currentClientSessionId) {
-          settleOutboxRequest(request.requestId, "failed", { code: "session_unavailable", detail: "Current session is not registered with intercom" });
+          settleOutboxRequest(pending, "failed", { code: "session_unavailable", detail: "Current session is not registered with intercom" });
           return;
         }
         const resolved = resolveOutboxTarget(sessions, currentClientSessionId, request.to);
         if (resolved.ok === false) {
-          settleOutboxRequest(request.requestId, "blocked", { code: resolved.code, detail: resolved.detail });
+          settleOutboxRequest(pending, "blocked", { code: resolved.code, detail: resolved.detail });
           return;
         }
         target = resolved.target;
       } catch (error) {
-        settleOutboxRequest(request.requestId, "failed", { code: "session_unavailable", detail: getErrorMessage(error) });
+        settleOutboxRequest(pending, "failed", { code: "session_unavailable", detail: getErrorMessage(error) });
         return;
       }
       if (!getLiveContext(liveContext, outboxGeneration)) {
-        settleOutboxRequest(request.requestId, "failed", { code: "session_ended", detail: "Session ended before confirmation" });
+        settleOutboxRequest(pending, "failed", { code: "session_ended", detail: "Session ended before confirmation" });
         return;
       }
 
@@ -1407,22 +1424,22 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
             `Allow ${request.extensionName} (${request.extensionId}) to send to "${target.label}":\n\n${request.message}`,
           );
         } catch (error) {
-          settleOutboxRequest(request.requestId, "blocked", { code: "confirmation_unavailable", detail: getErrorMessage(error) });
+          settleOutboxRequest(pending, "blocked", { code: "confirmation_unavailable", detail: getErrorMessage(error) });
           return;
         }
         if (!getLiveContext(liveContext, outboxGeneration)) {
-          settleOutboxRequest(request.requestId, "failed", { code: "session_ended", detail: "Session ended during confirmation" });
+          settleOutboxRequest(pending, "failed", { code: "session_ended", detail: "Session ended during confirmation" });
           return;
         }
         if (!confirmed) {
-          settleOutboxRequest(request.requestId, "rejected", { code: "user_cancelled", detail: "User cancelled the outbox request" });
+          settleOutboxRequest(pending, "rejected", { code: "user_cancelled", detail: "User cancelled the outbox request" });
           return;
         }
       }
 
       try {
         if (!getLiveContext(liveContext, outboxGeneration) || client !== activeClient || !activeClient.isConnected()) {
-          settleOutboxRequest(request.requestId, "failed", { code: "session_ended", detail: "Session ended before delivery" });
+          settleOutboxRequest(pending, "failed", { code: "session_ended", detail: "Session ended before delivery" });
           return;
         }
         const result = await activeClient.send(target.id, {
@@ -1436,11 +1453,11 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
           },
         });
         if (!getLiveContext(liveContext, outboxGeneration)) {
-          settleOutboxRequest(request.requestId, "failed", { code: "session_ended", detail: "Session ended during delivery" });
+          settleOutboxRequest(pending, "failed", { code: "session_ended", detail: "Session ended during delivery" });
           return;
         }
         if (!result.delivered) {
-          settleOutboxRequest(request.requestId, "failed", { code: "delivery_failed", messageId: result.id, detail: result.reason ?? "Delivery failed" });
+          settleOutboxRequest(pending, "failed", { code: "delivery_failed", messageId: result.id, detail: result.reason ?? "Delivery failed" });
           return;
         }
         pi.appendEntry("intercom_sent", {
@@ -1450,10 +1467,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
           timestamp: Date.now(),
           extension: { id: request.extensionId, name: request.extensionName, requestId: request.requestId },
         });
-        settleOutboxRequest(request.requestId, "sent", { messageId: result.id });
+        settleOutboxRequest(pending, "sent", { messageId: result.id });
       } catch (error) {
         const live = getLiveContext(liveContext, outboxGeneration);
-        settleOutboxRequest(request.requestId, "failed", {
+        settleOutboxRequest(pending, "failed", {
           code: live ? "session_unavailable" : "session_ended",
           detail: getErrorMessage(error),
         });
@@ -1461,6 +1478,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     })();
   }
   function shouldTriggerInboundMessage(entry: InboundMessageEntry, forceTrigger = false): boolean {
+    const replyWaiter = activeAsk?.waiter;
     // Relay origin is unverified. Only a reply to an ask still waiting here may wake a turn.
     if (entry.message.crossMachine && (!replyWaiter || entry.message.replyTo !== replyWaiter.replyTo)) {
       return false;
@@ -1481,14 +1499,15 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
   }
   function sendIncomingMessage(entry: InboundMessageEntry, delivery: "trigger" | "steer", generation = runtimeGeneration, forceTrigger = false): void {
     if (runtimeStarted && !getLiveContext(runtimeContext, generation)) {
-      emitMessageReceipt(entry.message.id, "expired", "session context no longer active before injection");
+      emitMessageReceipt(entry.receiptClient, entry.message.id, "expired", "session context no longer active before injection");
       return;
     }
     const injectedMessage = { ...entry.message, injectedAt: Date.now() };
     const replyCommand = delivery === "steer" && entry.replyCommand && entry.message.expectsReply
       ? intercomCallHint(config.toolExposure, `intercom({ action: "reply", replyTo: ${JSON.stringify(entry.message.id)}, message: "..." })`)
       : entry.replyCommand;
-    const deliveredEntry = { ...entry, message: injectedMessage, replyCommand };
+    const { receiptClient, ...messageEntry } = entry;
+    const deliveredEntry = { ...messageEntry, message: injectedMessage, replyCommand };
     replyTracker.queueTurnContext({ from: entry.from, message: injectedMessage, receivedAt: Date.now() });
     const senderDisplay = injectedMessage.crossMachine
       ? `${relaySenderName(injectedMessage.crossMachine.origin)} · unverified cross-machine`
@@ -1515,7 +1534,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       reserveIdleWake(triggerContext.sessionManager);
       pi.sendUserMessage("New intercom message above.", { deliverAs: "steer" });
     }
-    emitMessageReceipt(injectedMessage.id, "injected");
+    emitMessageReceipt(receiptClient, injectedMessage.id, "injected");
   }
   function sendIncomingBrokerMessage(entry: InboundMessageEntry, delivery: "trigger" | "steer", generation = runtimeGeneration): void {
     sendIncomingMessage(entry, delivery, generation);
@@ -1526,10 +1545,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     if (!activeContext.isIdle()) {
       if (!activeContext.hasUI) {
         if (!isBusyAutoReplyAsk(entry.message)) {
-          emitMessageReceipt(entry.message.id, "expired", BUSY_NON_INTERACTIVE_DETAIL);
+          emitMessageReceipt(entry.receiptClient, entry.message.id, "expired", BUSY_NON_INTERACTIVE_DETAIL);
           return;
         }
-        const activeClient = client;
+        const activeClient = entry.receiptClient;
         if (activeClient?.isConnected()) {
           void (async () => {
             try {
@@ -1570,25 +1589,26 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
   }
   function holdIncomingBrokerMessage(entry: InboundMessageEntry, ctx: ExtensionContext, generation: number): void {
     heldInboundMessages.push(entry);
-    emitMessageReceipt(entry.message.id, "queued", "held until delivery is safe");
+    emitMessageReceipt(entry.receiptClient, entry.message.id, "queued", "held until delivery is safe");
     if (!heldInboundTimer) {
       heldInboundTimer = setInterval(() => flushHeldInboundMessages(ctx, generation), 100);
       heldInboundTimer.unref();
     }
   }
-  function handleIncomingMessage(ctx: ExtensionContext, from: SessionInfo, message: Message, detachAccepted?: boolean): void {
+  function handleIncomingMessage(receiptClient: IntercomClient, ctx: ExtensionContext, from: SessionInfo, message: Message, detachAccepted?: boolean): void {
     const messageGeneration = runtimeGeneration;
     const liveContext = getLiveContext(ctx, messageGeneration);
     if (!liveContext) {
-      emitMessageReceipt(message.id, "expired", "session context no longer active on receipt");
+      emitMessageReceipt(receiptClient, message.id, "expired", "session context no longer active on receipt");
       return;
     }
-    const matchesReplyWaiter = replyWaiter !== null
+    const replyWaiter = activeAsk?.waiter;
+    const matchesReplyWaiter = replyWaiter !== undefined
       && ((from.name || from.id).toLowerCase() === replyWaiter.from.toLowerCase() || from.id === replyWaiter.from)
       && message.replyTo === replyWaiter.replyTo;
     const answeredAsk = message.replyTo ?? message.lateReplyTo;
     if (!matchesReplyWaiter && answeredAsk && staleAsks.has(answeredAsk)) {
-      emitMessageReceipt(message.id, "acknowledged", "stale reply suppressed");
+      emitMessageReceipt(receiptClient, message.id, "acknowledged", "stale reply suppressed");
       return;
     }
     const inboundKey = inboundMessageKey(from.id, message.id);
@@ -1599,29 +1619,30 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       ? findBrokerDetachRoute(from.id)
       : undefined;
     if (detachRoute) {
-      detachPendingMessages.set(inboundKey, message);
+      const pending = { receiptClient, message };
+      detachPendingMessages.set(inboundKey, pending);
       void requestSubagentDetach(detachRoute, messageGeneration).then((accepted) => {
-        if (detachPendingMessages.get(inboundKey) !== message) return;
+        if (detachPendingMessages.get(inboundKey) !== pending || !getLiveContext(liveContext, messageGeneration)) return;
         detachPendingMessages.delete(inboundKey);
-        if (getLiveContext(liveContext, messageGeneration)) handleIncomingMessage(liveContext, from, message, accepted);
+        handleIncomingMessage(receiptClient, liveContext, from, message, accepted);
       });
       return;
     }
     // Refuse before any proof receipt, so the sender hears "not delivered" instead of "delivered".
     // A duplicate of an accepted message stays a duplicate.
     if (!detachAccepted && !matchesReplyWaiter && !alreadyAccepted && !isBusyAutoReplyAsk(message) && !liveContext.hasUI && !liveContext.isIdle() && agentRunning) {
-      emitMessageReceipt(message.id, "expired", BUSY_NON_INTERACTIVE_DETAIL);
+      emitMessageReceipt(receiptClient, message.id, "expired", BUSY_NON_INTERACTIVE_DETAIL);
       return;
     }
     const receiverReceivedAt = Date.now();
     if (hasSeenInboundMessage(from, message, receiverReceivedAt)) {
-      emitMessageReceipt(message.id, "acknowledged", "duplicate message id suppressed");
+      emitMessageReceipt(receiptClient, message.id, "acknowledged", "duplicate message id suppressed");
       return;
     }
     const receivedMessage = { ...message, receiverReceivedAt };
-    emitMessageReceipt(receivedMessage.id, "receiver_received");
+    emitMessageReceipt(receiptClient, receivedMessage.id, "receiver_received");
     if (matchesReplyWaiter) {
-      emitMessageReceipt(receivedMessage.id, "acknowledged", "matched reply waiter");
+      emitMessageReceipt(receiptClient, receivedMessage.id, "acknowledged", "matched reply waiter");
       replyWaiter!.resolve(receivedMessage);
       return;
     }
@@ -1635,8 +1656,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         ? intercomCallHint(config.toolExposure, `intercom({ action: "reply", message: "..." })`)
         : undefined;
     replyTracker.recordIncomingMessage(from, receivedMessage, receiverReceivedAt);
-    emitMessageReceipt(receivedMessage.id, "acknowledged", "accepted by receiver");
-    const entry = { from, message: receivedMessage, replyCommand, bodyText };
+    emitMessageReceipt(receiptClient, receivedMessage.id, "acknowledged", "accepted by receiver");
+    const entry = { from, message: receivedMessage, replyCommand, bodyText, receiptClient };
     // Busy without an agent run cannot steer; manual compaction can discard an appended custom entry.
     if (detachAccepted) {
       sendIncomingBrokerMessage(entry, "trigger", messageGeneration);
@@ -1705,7 +1726,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
           });
           break;
         case "message_control":
-          handleMessageControl(message.from, message.control);
+          handleMessageControl(nextClient, message.from, message.control);
           break;
         case "session_joined":
           for (const namespace of localExtensions.keys()) {
@@ -1726,20 +1747,17 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     });
     nextClient.on("message", (from, message) => {
       const liveContext = getLiveContext();
-      if (client !== nextClient) {
+      if (client !== nextClient || !liveContext) {
+        emitMessageReceipt(nextClient, message.id, "expired", "session context no longer active on receipt");
         return;
       }
-      if (!liveContext) {
-        emitMessageReceipt(message.id, "expired", "session context no longer active on receipt");
-        return;
-      }
-      handleIncomingMessage(liveContext, from, message);
+      handleIncomingMessage(nextClient, liveContext, from, message);
     });
     nextClient.on("disconnected", (error: Error) => {
       if (client !== nextClient) {
         return;
       }
-      rejectReplyWaiter(new Error(`Disconnected while waiting for reply: ${error.message}`, { cause: error }));
+      rejectActiveAsk(new Error(`Disconnected while waiting for reply: ${error.message}`, { cause: error }));
       markLocalExtensionsDisconnected();
       client = null;
       if (!shuttingDown && !disposed) {
@@ -1751,9 +1769,12 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       // Keep broker/socket noise out of the TUI. Reconnect logic runs from the disconnect path.
     });
   }
-  function markLocalExtensionsDisconnected(): void {
-    for (const [namespace, extension] of localExtensions) {
+  function markLocalExtensionsDisconnected(clearState = false): void {
+    for (const extension of localExtensions.values()) {
       extension.owner = undefined;
+      if (clearState) extension.state = undefined;
+    }
+    for (const namespace of localExtensions.keys()) {
       emitLocalExtensionEvent(namespace, { type: "connection", connected: false, supported: false });
       emitLocalExtensionEvent(namespace, { type: "owner" });
     }
@@ -1898,30 +1919,39 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     }
     return { result: await attempt(match.id), display: match.name!, resolution: ` ("${rawTo}" resolved to "${match.name}")` };
   }
-  /** Blocking variant: each attempt registers its reply waiter before sending and releases it when refused, so a retry can register its own. */
+  /** Reserve one slot for the logical ask, including the roster lookup between attempts. */
   async function askWithNamePrefixFallback(activeClient: IntercomClient, target: PrefixTarget, payload: Omit<Parameters<IntercomClient["send"]>[1], "messageId" | "expectsReply">, wait: {
     signal: AbortSignal | undefined;
     onAttempt: (askId: string) => void;
     deliveryState: () => string;
   }): Promise<PrefixSend & { reply: Promise<Message> }> {
+    if (activeAsk) throw new Error("Already waiting for a reply");
+    const ask: ActiveAsk = { target: target.firstTarget };
+    activeAsk = ask;
+    const release = () => { if (activeAsk === ask) activeAsk = null; };
     let reply!: Promise<Message>;
-    const sent = await sendWithNamePrefixFallback(activeClient, target, async (attemptTo) => {
-      // The listSessions round trip before a retry can outlive an abort; never send an ask nobody can cancel.
-      if (wait.signal?.aborted) {
-        throw new Error("Cancelled");
-      }
-      const askId = randomUUID();
-      wait.onAttempt(askId);
-      reply = waitForReply(attemptTo, askId, wait.signal, () => activeClient.cancelAsk(askId), wait.deliveryState);
-      reply.catch(() => undefined);
-      const result = await activeClient.send(attemptTo, { ...payload, messageId: askId, expectsReply: true });
-      if (!result.delivered) {
-        rejectReplyWaiter(new Error(undeliveredText(attemptTo, result)));
-        await reply.catch(() => undefined);
-      }
-      return result;
-    });
-    return { ...sent, reply };
+    try {
+      const sent = await sendWithNamePrefixFallback(activeClient, target, async (attemptTo) => {
+        // The fallback roster lookup can outlive an abort or disconnect.
+        if (ask.error) throw ask.error;
+        if (wait.signal?.aborted) throw new Error("Cancelled");
+        const askId = randomUUID();
+        wait.onAttempt(askId);
+        const waiter = waitForReply(ask, attemptTo, askId, wait.signal, () => activeClient.cancelAsk(askId), wait.deliveryState);
+        reply = waiter.promise;
+        void reply.catch(() => undefined);
+        const result = await activeClient.send(attemptTo, { ...payload, messageId: askId, expectsReply: true });
+        if (!result.delivered) waiter.reject(new Error(undeliveredText(attemptTo, result)));
+        return result;
+      });
+      if (sent.result.delivered) void reply.then(release, release);
+      else release();
+      return { ...sent, reply };
+    } catch (error) {
+      ask.waiter?.reject(toError(error));
+      release();
+      throw error;
+    }
   }
   function editDistance(a: string, b: string): number {
     let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
@@ -1960,15 +1990,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       return `No connected session matches "${to}". Nearest name: "${nearest.name}" (${prefixes.get(nearest.id)!}). Run intercom list and address the session by its full name or the id shown in parentheses.`;
     }
     return `No connected session matches "${to}". Run intercom list for connected sessions.`;
-  }
-  async function resolveSupervisorTarget(activeClient: IntercomClient, metadata: ChildOrchestratorMetadata): Promise<string | null> {
-    if (metadata.orchestratorSessionId) {
-      const bySessionId = await resolveSessionTarget(activeClient, metadata.orchestratorSessionId);
-      if (bySessionId) {
-        return bySessionId.id;
-      }
-    }
-    return (await resolveSessionTarget(activeClient, metadata.orchestratorTarget))?.id ?? null;
   }
   async function resolveCwdDeliveryTarget(activeClient: IntercomClient, options: {
     to?: string;
@@ -2263,8 +2284,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     clearReconnectTimer();
     clearStartupConnectTimer();
     clearNamePollTimer();
-    rejectReplyWaiter(new Error("Session replaced"));
-    replyTracker.reset();
+    rejectActiveAsk(new Error("Session replaced"));
+    discardIncomingWork("session replaced before injection");
     staleAsks.clear();
     if (previousClient) {
       client = null;
@@ -2288,8 +2309,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     lastPresenceName = initialPresenceIdentity.name;
     lastPresenceRuntimeFallbackAlias = initialPresenceIdentity.runtimeFallbackAlias;
     agentRunning = false;
-    detachPendingMessages.clear();
-    expireHeldInboundMessages("session replaced before injection");
     activeTools.clear();
     liveSubagentRuns.clear();
     startNamePoll();
@@ -2439,12 +2458,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     clearReconnectTimer();
     clearNamePollTimer();
     restoreIntercomSessionId();
-    rejectReplyWaiter(new Error("Session shutting down"));
-    replyTracker.reset();
+    rejectActiveAsk(new Error("Session shutting down"));
+    discardIncomingWork("session shut down before injection");
     staleAsks.clear();
     agentRunning = false;
-    detachPendingMessages.clear();
-    expireHeldInboundMessages("session shut down before injection");
     activeTools.clear();
     liveSubagentRuns.clear();
     if (client) {
@@ -2658,20 +2675,19 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         }
 
         const metadata = childOrchestratorMetadata;
-        let resolvedSupervisor: string | null;
+        const explicitSupervisorId = metadata.orchestratorSessionId;
+        let sendTo: string;
         try {
-          resolvedSupervisor = await resolveSupervisorTarget(connectedClient, metadata);
+          sendTo = explicitSupervisorId ?? (await resolveSessionTarget(connectedClient, metadata.orchestratorTarget))?.id ?? metadata.orchestratorTarget;
         } catch (error) {
           return {
             content: [{ type: "text", text: `Failed to resolve supervisor target: ${getErrorMessage(error)}` }],
             details: { error: true },
           };
         }
-        // A stable supervisor id is authoritative: an unresolved one goes to the broker raw, so its
-        // mailbox lookup by id applies, and never falls back to a name-prefix guess.
-        const sendTo = resolvedSupervisor ?? metadata.orchestratorSessionId ?? metadata.orchestratorTarget;
+        const exactId = explicitSupervisorId !== undefined;
         const supervisorTarget: PrefixTarget = {
-          rawTo: metadata.orchestratorSessionId ? "" : metadata.orchestratorTarget,
+          rawTo: exactId ? "" : metadata.orchestratorTarget,
           firstTarget: sendTo,
           display: metadata.orchestratorTarget,
         };
@@ -2703,6 +2719,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
           try {
             const sent = await sendWithNamePrefixFallback(connectedClient, supervisorTarget, (attemptTo) => connectedClient.send(attemptTo, {
               text: formatChildOrchestratorMessage("update", metadata, message),
+              exactId,
             }));
             const { result } = sent;
             if (!result.delivered) {
@@ -2730,7 +2747,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
           }
         }
 
-        if (replyWaiter) {
+        if (activeAsk) {
           return {
             content: [{ type: "text", text: "Already waiting for a reply" }],
             details: { error: true },
@@ -2749,7 +2766,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
           const requestText = reason === "interview_request"
             ? formatChildOrchestratorMessage("interview", metadata, formatSupervisorInterviewRequest(supervisorInterview!, typeof params.message === "string" ? params.message : undefined))
             : formatChildOrchestratorMessage("ask", metadata, params.message as string);
-          const sent = await askWithNamePrefixFallback(connectedClient, supervisorTarget, { text: requestText }, {
+          const sent = await askWithNamePrefixFallback(connectedClient, supervisorTarget, { text: requestText, exactId }, {
             signal,
             onAttempt: (askId) => { questionId = askId; },
             deliveryState: () => latestDeliveryState(questionId, deliveryState),
@@ -2759,7 +2776,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
           if (!sendResult.delivered) {
             return {
               content: [{ type: "text", text: supervisorFailureText(sent, true) }],
-              details: { error: true },
+              details: { error: true, ...(exactId && sendResult.code ? { code: sendResult.code } : {}) },
             };
           }
           pi.appendEntry("intercom_sent", {
@@ -2795,7 +2812,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
               : {},
           };
         } catch (error) {
-          rejectReplyWaiter(toError(error));
           return {
             content: [{ type: "text", text: `Failed: ${getErrorMessage(error)}` }],
             details: { error: true, ...(questionId ? { messageId: questionId, deliveryState: latestDeliveryState(questionId, deliveryState) } : {}) },
@@ -3097,7 +3113,7 @@ Usage:
             };
           }
 
-          if (replyWaiter) {
+          if (activeAsk) {
             return {
               content: [{ type: "text", text: "Already waiting for a reply" }],
               details: { error: true },
@@ -3148,7 +3164,7 @@ Usage:
                 details: { error: true },
               };
             }
-            if (replyWaiter) {
+            if (activeAsk) {
               return {
                 content: [{ type: "text", text: "Already waiting for a reply" }],
                 details: { error: true },
@@ -3195,7 +3211,6 @@ Usage:
               details: { recipientLabel: askTarget, ...(target.projectPane ? { openedProjectPane: true, paneId: target.projectPane.paneId, projectRoot: target.projectPane.projectRoot } : {}) },
             };
           } catch (error) {
-            rejectReplyWaiter(toError(error));
             return {
               content: [{ type: "text", text: `Failed: ${getErrorMessage(error)}` }],
               details: {
@@ -3461,30 +3476,35 @@ Usage:
       notifyCommand(liveContext, `Already in intercom pool: ${requested}`, "info", commandGeneration);
       return;
     }
-    if (replyWaiter) {
+    if (activeAsk) {
       // The reply is routed inside the current pool and would be lost after the switch.
-      notifyCommand(liveContext, `Cannot switch intercom pool while waiting for a reply from "${replyWaiter.from}". Wait for the reply or cancel the ask first.`, "warning", commandGeneration);
+      notifyCommand(liveContext, `Cannot switch intercom pool while waiting for a reply from "${activeAsk.waiter?.from ?? activeAsk.target}". Wait for the reply or cancel the ask first.`, "warning", commandGeneration);
       return;
     }
 
     setIntercomScopeId(nextPool);
     const previousClient = client;
     client = null;
+    const nextGeneration = ++runtimeGeneration;
+    clearStartupConnectTimer();
     clearReconnectTimer();
-    markLocalExtensionsDisconnected();
+    discardIncomingWork("intercom pool changed before injection");
+    seenInboundMessages.clear();
+    failPendingOutboxRequests(commandGeneration, "session_ended", "Intercom pool changed");
+    markLocalExtensionsDisconnected(true);
     await previousClient?.disconnect().catch(() => undefined);
-    if (!getLiveContext(liveContext, commandGeneration)) return;
+    if (!getLiveContext(liveContext, nextGeneration)) return;
     try {
       await ensureConnected("background");
     } catch (error) {
-      if (getLiveContext(liveContext, commandGeneration)) {
+      if (getLiveContext(liveContext, nextGeneration)) {
         // A tool connect that started during the switch may own this failed attempt, and it does not retry.
         scheduleReconnect();
       }
-      notifyCommand(liveContext, `Switched to intercom pool ${requested}, but intercom is unavailable: ${getErrorMessage(error)}. Retrying in the background.`, "warning", commandGeneration);
+      notifyCommand(liveContext, `Switched to intercom pool ${requested}, but intercom is unavailable: ${getErrorMessage(error)}. Retrying in the background.`, "warning", nextGeneration);
       return;
     }
-    notifyCommand(liveContext, `Joined intercom pool: ${requested}`, "info", commandGeneration);
+    notifyCommand(liveContext, `Joined intercom pool: ${requested}`, "info", nextGeneration);
   }
 
   async function runHandoverCommand(args: string, ctx: ExtensionContext): Promise<void> {

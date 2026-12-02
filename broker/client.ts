@@ -5,7 +5,7 @@ import { writeMessage, createMessageReader } from "./framing.ts";
 import { getBrokerConnectTarget, type BrokerConnectTarget } from "./paths.ts";
 import { isBrokerHealthOkMessage, isMessage, isMessageControl, isMessageReceipt, isSessionInfo } from "./protocol.ts";
 import { getIntercomScopeId } from "../config.ts";
-import { EXACT_SEND_FEATURE, EXTENSION_BUS_FEATURE, SESSION_HELD_ERROR_CODE, type DeliveryDetails } from "../types.ts";
+import { EXACT_ID_SEND_FEATURE, EXACT_SEND_FEATURE, EXTENSION_BUS_FEATURE, SESSION_HELD_ERROR_CODE, type DeliveryDetails } from "../types.ts";
 import type {
   Attachment,
   BrokerMessage,
@@ -28,6 +28,7 @@ class SessionListError extends Error {
 
 interface SendOptions {
   text: string;
+  exactId?: boolean;
   attachments?: Attachment[];
   replyTo?: string;
   expectsReply?: boolean;
@@ -699,6 +700,7 @@ export class IntercomClient extends EventEmitter {
       },
     };
 
+    const exactId = options.exactId && this.supportsFeature(EXACT_ID_SEND_FEATURE);
     const sendOnce = (targetId?: string, targetEpoch?: string): Promise<SendResult> => new Promise((resolve, reject) => {
       const wrappedResolve = (result: SendResult) => {
         clearTimeout(timeout);
@@ -717,7 +719,7 @@ export class IntercomClient extends EventEmitter {
       this.pendingSends.set(messageId, { resolve: wrappedResolve, reject: wrappedReject });
 
       try {
-        writeMessage(socket, { type: "send", to, message, ...(targetId && targetEpoch ? { targetId, targetEpoch } : {}) });
+        writeMessage(socket, { type: "send", to, message, ...(exactId ? { exactId: true } : {}), ...(targetId && targetEpoch ? { targetId, targetEpoch } : {}) });
       } catch (error) {
         clearTimeout(timeout);
         this.pendingSends.delete(messageId);
@@ -725,13 +727,20 @@ export class IntercomClient extends EventEmitter {
       }
     });
 
-    if (!this.supportsFeature(EXACT_SEND_FEATURE) || options.replyTo) {
-      return sendOnce();
+    const sendWithoutPin = () => options.exactId && !exactId
+      ? Promise.resolve<SendResult>({
+          id: messageId, delivered: false, delivery: "failed", retryable: false, outcomeKnown: true,
+          code: "E_EXACT_ID_UNSUPPORTED", reason: "The connected broker cannot route this message by exact session ID",
+        })
+      : sendOnce();
+    if (!this.supportsFeature(EXACT_SEND_FEATURE) || (options.replyTo && !options.exactId)) {
+      return sendWithoutPin();
     }
 
     const resolveTarget = async (): Promise<{ id: string; epoch: string } | null> => {
       const sessions = await this.listSessions();
       const byId = sessions.find((session) => session.id === to);
+      if (options.exactId) return byId?.endpointEpoch ? { id: byId.id, epoch: byId.endpointEpoch } : null;
       const byName = byId ? [] : sessions.filter((session) => session.name?.toLowerCase() === to.toLowerCase());
       const byPrefix = byId || byName.length > 0 ? [] : sessions.filter((session) => session.id.startsWith(to));
       const matches = byId ? [byId] : byName.length > 0 ? byName : byPrefix;
@@ -740,11 +749,11 @@ export class IntercomClient extends EventEmitter {
     };
 
     const target = await resolveTarget();
-    if (!target) return sendOnce();
+    if (!target) return sendWithoutPin();
     const result = await sendOnce(target.id, target.epoch);
     if (result.code !== "E_TARGET_REBOUND") return result;
     const reboundTarget = await resolveTarget();
-    return reboundTarget ? sendOnce(reboundTarget.id, reboundTarget.epoch) : result;
+    return reboundTarget ? sendOnce(reboundTarget.id, reboundTarget.epoch) : exactId ? sendWithoutPin() : result;
   }
 
   cancelMessage(messageId: string): Promise<SendResult> {
