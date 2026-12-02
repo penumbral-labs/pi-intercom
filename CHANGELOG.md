@@ -70,7 +70,7 @@ All notable changes to the `pi-intercom` extension will be documented in this fi
 - Queued exact-ID mail goes only to that ID, not to a namesake in the same directory. Ordinary mailbox continuity is unchanged. (PR5-CR-14)
 - Moving a directory symlink after registration cannot redirect queued mail to a namesake in a different project. (I2H-reviewer-1)
 - Retrying a message ID in a different routing mode is refused rather than changing the original delivery contract. (I2H-reviewer-3)
-- A message ID awaiting receipt proof remains reserved even if the sender disconnects or replay history fills, so a late receipt cannot confirm a different delivery. If the broker reaches its receipt limit, new sends that need proof are refused and queued mail waits for capacity. (I2H-reviewer-4)
+- A message ID awaiting receipt proof remains reserved even if the sender disconnects or replay history fills, so a late receipt cannot confirm a different delivery. (I2H-reviewer-4)
 - Queued mail for a runtime fallback alias stays with the original session ID instead of transferring to a namesake. (PR5-CR-1)
 - Mailbox delivery to a receipt-capable receiver stays queued until receipt proof; an unconfirmed delivery can be retried when the receiver reconnects. (PR5-ARCH-3)
 - Retrying a queued message ID after replay history expires or fills no longer adds a second mailbox copy. (PR5-CR-3)

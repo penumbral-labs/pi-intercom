@@ -2183,61 +2183,6 @@ for (const scenario of ["sender disconnect", "replay cache pressure"] as const) 
   });
 }
 
-test("broker bounds unproved receipts, then admits new sends and flushes deferred mail (I2H-reviewer-4)", { concurrency: false }, async () => {
-  const { planner, cleanup } = await withEnv("PI_INTERCOM_RECEIPT_TIMEOUT_MS", "4000", setupClients);
-  const target = new IntercomClient();
-  const mailbox = new IntercomClient();
-  const registration = { cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now(), acknowledgesReceipts: true };
-  const targetId = "receipt-capacity-target";
-  const mailboxId = "receipt-capacity-mailbox";
-  const received: Message[] = [];
-  const flushed: Message[] = [];
-  const mailId = "receipt-capacity-mail";
-  const refusedId = "receipt-capacity-refused";
-  const admittedId = "receipt-capacity-admitted";
-  const prove = (receiver: IntercomClient, messageId: string) => receiver.sendMessageReceipt({ messageId, status: "receiver_received", timestamp: Date.now() });
-  target.on("message", (_from, message: Message) => received.push(message));
-  mailbox.on("message", (_from, message: Message) => flushed.push(message));
-  try {
-    await target.connect({ ...registration, name: targetId }, targetId);
-    await mailbox.connect({ ...registration, name: mailboxId }, mailboxId);
-    await mailbox.disconnect();
-    await waitForNoSessionId(planner, mailboxId);
-    assert.equal((await planner.send(mailboxId, { messageId: mailId, text: "Deferred" })).delivery, "queued");
-    await sendDeliveryPressure(4096, targetId, "receipt-capacity-filler");
-    await target.listSessions();
-    assert.equal(received.length, 4096);
-
-    await mailbox.connect({ ...registration, name: mailboxId }, mailboxId);
-    await mailbox.listSessions();
-    const beforeRelease = flushed.map(({ id }) => id);
-    const refused = planner.send(targetId, { messageId: refusedId, text: "Do not write" });
-    void refused.catch(() => undefined);
-    await waitForCondition(() => received.some(({ id }) => id === refusedId), "over-capacity write", 100).catch(() => undefined);
-    if (received.some(({ id }) => id === refusedId)) prove(target, refusedId);
-    const refusal = await refused;
-    await target.listSessions();
-    assert.deepEqual({ code: refusal.code, known: refusal.outcomeKnown, received: received.slice(4096).map(({ id }) => id), beforeRelease }, {
-      code: "E_RECEIPT_CAPACITY", known: true, received: [], beforeRelease: [],
-    });
-
-    // The first release is consumed by the already-queued mail; proving it frees a slot for a new send.
-    prove(target, received[0]!.id);
-    await waitForReplyMessage(flushed, mailId);
-    assert.deepEqual(flushed.map(({ id }) => id), [mailId]);
-    prove(mailbox, mailId);
-    await mailbox.listSessions();
-    const admitted = planner.send(targetId, { messageId: admittedId, text: "One slot available" });
-    void admitted.catch(() => undefined);
-    await waitForReplyMessage(received, admittedId);
-    prove(target, admittedId);
-    assert.equal((await admitted).delivery, "socket_delivered");
-  } finally {
-    await Promise.all([target.disconnect(), mailbox.disconnect()]);
-    await cleanup();
-  }
-});
-
 test("broker delivers a mailbox larger than its write cap without dropping the reconnecting session", { concurrency: false }, async () => {
   const { planner, cleanup } = await setupClients();
   const registration = { name: "big-mailbox", cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() };
@@ -3604,20 +3549,25 @@ test("switching pools expires held inbound work on its original connection (PR5-
 
 test("switching A to B to A acknowledges redelivery without injecting again (I2H-reviewer-5)", { concurrency: false }, async (t) => {
   const { default: piIntercomExtension } = await import("./index.ts");
-  const { planner, cleanup } = await setupClients();
+  const { planner, orchestrator, cleanup } = await setupClients();
   const otherPool = new IntercomClient();
   const workerId = "pool-redelivery-worker-id";
   const worker = createExtensionHarness("pool-redelivery-worker", { sessionId: workerId, hasUI: true, ui: { notify: () => undefined } });
   const offline = new IntercomClient();
+  const senderId = planner.sessionId!;
   const messageId = "pool-redelivery-id";
   const otherMessageId = "pool-redelivery-other-id";
   const receiptsA: string[] = [];
   const receiptsB: string[] = [];
+  const sharedIdReceiptsB: string[] = [];
   const unsubscribeA = planner.onMessageReceipt((_from, receipt) => { if (receipt.messageId === messageId) receiptsA.push(receipt.status); });
-  const unsubscribeB = otherPool.onMessageReceipt((_from, receipt) => { if (receipt.messageId === otherMessageId) receiptsB.push(receipt.status); });
+  const unsubscribeB = otherPool.onMessageReceipt((_from, receipt) => {
+    if (receipt.messageId === otherMessageId) receiptsB.push(receipt.status);
+    if (receipt.messageId === messageId) sharedIdReceiptsB.push(receipt.status);
+  });
   try {
     await withIntercomScope(undefined, async () => {
-      await connectClientWithScope(otherPool, "redelivery-b", planner.sessionId!, "planner");
+      await connectClientWithScope(otherPool, "redelivery-b", senderId, "planner");
       await connectClientWithScope(offline, undefined, workerId, "pool-redelivery-worker");
       await offline.disconnect();
       await waitForNoSessionId(planner, workerId);
@@ -3647,6 +3597,20 @@ test("switching A to B to A acknowledges redelivery without injecting again (I2H
         accepted: worker.sentMessages.map(({ message }) => (message.details as { message: Message }).message.content.text),
         receiptsA,
       }, { accepted: ["Accepted in A", "Distinct delivery in B"], receiptsA: ["acknowledged"] });
+
+      // A's redelivery proved receipt; retiring its sender also retires the broker's route.
+      // B can now independently deliver the same sender ID and message ID (I2J-reviewer-5).
+      await planner.disconnect();
+      await waitForNoSessionId(orchestrator, senderId);
+      await switchPool("redelivery-b", worker.ctx);
+      assert.equal((await otherPool.send(workerId, { messageId, text: "Same ID accepted in B" })).delivery, "socket_delivered");
+      assert.equal(sharedIdReceiptsB[0], "receiver_received", "B must accept the shared ID, not acknowledge it as a duplicate");
+      await waitForCondition(() => sharedIdReceiptsB.includes("injected"), "shared ID injected in B");
+      const sharedIdInjections = worker.sentMessages
+        .map(({ message }) => (message.details as { message: Message }).message)
+        .filter(({ id }) => id === messageId)
+        .map(({ content }) => content.text);
+      assert.deepEqual(sharedIdInjections, ["Accepted in A", "Same ID accepted in B"]);
     });
   } finally {
     unsubscribeA();

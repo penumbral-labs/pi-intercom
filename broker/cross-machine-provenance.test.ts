@@ -52,12 +52,12 @@ test("protocol validates the complete SSH relay provenance discriminator and ori
 
 test("broker replay fingerprints distinguish every asserted origin field", () => {
   const message = messageWith(provenance) as Message;
-  const original = messageDeliveryFingerprint(message, "receiver-session");
+  const original = messageDeliveryFingerprint(message, "receiver-session", false);
   for (const [field, value] of [["name", "other"], ["sessionId", "other"], ["machine", "other"]] as const) {
     const changed: Message = {
       ...message,
       crossMachine: { ...provenance, origin: { ...origin, [field]: value } },
     };
-    assert.notEqual(messageDeliveryFingerprint(changed, "receiver-session"), original);
+    assert.notEqual(messageDeliveryFingerprint(changed, "receiver-session", false), original);
   }
 });
