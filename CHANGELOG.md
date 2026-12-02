@@ -4,6 +4,7 @@ All notable changes to the `pi-intercom` extension will be documented in this fi
 
 ## Penumbral Labs fork on upstream 0.19.0
 
+- Hard fork of `nicobailon/pi-intercom` at v0.19.0, with no further upstream syncs; it becomes memodyne's message bus in north-star milestone 4.
 - Acknowledge but do not inject replies to cancelled or timed-out asks, including supervisor asks.
 - Use the pi-subagents 0.90.0 event contract to detach foreground children for Intercom coordination when a route is available. Cancellation and supersession still suppress a message while it waits for detach. The installed parallel runner does not expose a detach route; real parallel detach needs a pi-subagents follow-up.
 - Keep Intercom's supervisor fallback when the legacy native-channel metadata is incomplete or its child index is malformed. Keep local relays inactive while Intercom is disabled or stopped, and restore delivery and acknowledgements on restart.
