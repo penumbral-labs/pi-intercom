@@ -5848,6 +5848,62 @@ test("foreground control relay requests a child detach before delivering locally
   }
 });
 
+test("parallel siblings use their child index on the shared foreground detach route", { concurrency: false }, async () => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { planner, cleanup } = await setupClients();
+  const child = new IntercomClient();
+  const harness = createExtensionHarness("parallel-parent", { hasUI: true, isIdle: () => false });
+  const first = fakeForegroundDetach(harness, true);
+  const second = fakeForegroundDetach(harness, true, 1);
+  try {
+    piIntercomExtension(harness.pi as never);
+    await harness.emitLifecycle("session_start");
+    const parent = await waitForSessionByName(planner, "parallel-parent");
+    await child.connect({ name: "second sibling", cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() }, "subagent-review-worker-run-42-2");
+    await harness.emitLifecycle("agent_start");
+    await harness.emitLifecycle("tool_execution_start", { toolCallId: "parallel-tool", toolName: "subagent" });
+    first.lifecycle("started");
+    assert.equal((await child.send(parent.id, { text: "second child update" })).delivered, true);
+    assert.equal(second.requests.length, 1);
+    const request = second.requests[0] as { requestId: string };
+    assert.deepEqual(request, { requestId: request.requestId, ...second.route });
+    assert.equal(harness.entries.some(({ type }) => type.startsWith("intercom_detach_")), false);
+    assert.match(harness.sentMessages[0]?.message.content ?? "", /second child update/);
+  } finally {
+    await harness.emitLifecycle("session_shutdown");
+    await child.disconnect();
+    await cleanup();
+  }
+});
+
+test("foreground result relay delivers and acknowledges after a sibling refuses detach", { concurrency: false }, async () => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { cleanup } = await setupClients();
+  const harness = createExtensionHarness("parallel-relay", { hasUI: true, isIdle: () => false });
+  const fake = fakeForegroundDetach(harness, false, 1);
+  const acks: unknown[] = [];
+  harness.pi.events.on("subagent:result-intercom-delivery", (ack) => acks.push(ack));
+  try {
+    piIntercomExtension(harness.pi as never);
+    await harness.emitLifecycle("session_start");
+    await harness.emitLifecycle("agent_start");
+    await harness.emitLifecycle("tool_execution_start", { toolCallId: "parallel-tool", toolName: "subagent" });
+    fake.lifecycle("started");
+    harness.pi.events.emit("subagent:result-intercom", {
+      to: "parallel-relay", requestId: "parallel-result", source: "foreground", message: "sibling result",
+      runId: fake.route.runId, agent: fake.route.agent, index: 1,
+    });
+    await waitForCondition(() => acks.length === 1, "result relay acknowledgment");
+    assert.equal(fake.requests.length, 1);
+    assert.deepEqual(acks, [{ requestId: "parallel-result", delivered: true }]);
+    assert.equal(harness.entries.filter(({ type }) => type === "intercom_detach_refused").length, 1);
+    assert.match(harness.sentMessages[0]?.message.content ?? "", /sibling result/);
+  } finally {
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
 test("subagent relay events wake an idle orchestrator and steer a busy one", { concurrency: false }, async () => {
   const { default: piIntercomExtension } = await import("./index.ts");
   const { cleanup } = await setupClients();
