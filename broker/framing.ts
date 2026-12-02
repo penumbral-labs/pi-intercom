@@ -12,16 +12,8 @@ export class IntercomFrameTooLargeError extends Error {
   }
 }
 
-/**
- * Write a length-prefixed message to a socket.
- * Format: 4-byte big-endian length + JSON payload
- * Destroys the socket instead of writing when its peer has stopped reading.
- */
-export function writeMessage(socket: Socket, msg: unknown): void {
-  if (socket.writableLength > MAX_QUEUED_WRITE_BYTES) {
-    socket.destroy();
-    return;
-  }
+/** Encode a 4-byte big-endian length followed by the JSON payload. */
+export function encodeFrame(msg: unknown): Buffer {
   const json = JSON.stringify(msg);
   const payloadLength = Buffer.byteLength(json, "utf-8");
   if (payloadLength > MAX_FRAME_BYTES) throw new IntercomFrameTooLargeError(payloadLength);
@@ -30,7 +22,22 @@ export function writeMessage(socket: Socket, msg: unknown): void {
   const frame = Buffer.allocUnsafeSlow(4 + payloadLength);
   frame.writeUInt32BE(payloadLength, 0);
   frame.write(json, 4, payloadLength, "utf-8");
+  return frame;
+}
+
+/** Destroys the socket instead of writing when its peer has stopped reading. */
+export function writeFrame(socket: Socket, frame: Buffer): boolean {
+  if (socket.destroyed || socket.writableEnded) return false;
+  if (socket.writableLength > MAX_QUEUED_WRITE_BYTES) {
+    socket.destroy();
+    return false;
+  }
   socket.write(frame);
+  return true;
+}
+
+export function writeMessage(socket: Socket, msg: unknown): void {
+  writeFrame(socket, encodeFrame(msg));
 }
 
 /**

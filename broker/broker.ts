@@ -2,7 +2,7 @@ import net from "net";
 import { chmodSync, mkdirSync, readdirSync, readFileSync, writeFileSync, unlinkSync } from "fs";
 import { join } from "path";
 import { createHash, randomUUID } from "crypto";
-import { writeMessage, createMessageReader, MAX_FRAME_BYTES } from "./framing.ts";
+import { encodeFrame, writeFrame, writeMessage, createMessageReader, IntercomFrameTooLargeError, MAX_FRAME_BYTES } from "./framing.ts";
 import { isMessage, isMessageReceipt, isSessionId, isSessionRegistration, messageDeliveryFingerprint } from "./protocol.ts";
 import {
   ensureIntercomRuntimeDir,
@@ -24,6 +24,7 @@ import { ExtensionStateManager } from "./extension-state.ts";
 import { assertNoLiveBroker } from "./runtime-claim.ts";
 import { resolveHerdrLocations } from "../herdr-location.ts";
 
+const MESSAGE_TOO_LARGE_REASON = "Message is too large after broker metadata was added";
 const INTERCOM_DIR = getIntercomDirPath();
 const LISTEN_TARGET = getBrokerListenTarget();
 const PID_PATH = join(INTERCOM_DIR, "broker.pid");
@@ -711,7 +712,6 @@ class IntercomBroker {
             .map(session => [session.info.id, session.herdrSessionPath!] as const),
         );
         void resolveHerdrLocations(sessions, { sessionPaths: herdrSessionPaths })
-          .then((resolvedSessions) => writeMessage(socket, { type: "sessions", requestId, sessions: resolvedSessions }))
           .catch((cause) => {
             const detail = cause instanceof Error ? cause.message : String(cause);
             const fallback = sessions.map((session) => {
@@ -723,8 +723,17 @@ class IntercomBroker {
                   : { status: "not_hosted" as const },
               };
             });
-            writeMessage(socket, { type: "sessions", requestId, sessions: fallback });
-          });
+            return fallback;
+          })
+          .then((resolvedSessions) => {
+            try {
+              writeMessage(socket, { type: "sessions", requestId, sessions: resolvedSessions });
+            } catch (error) {
+              if (!(error instanceof IntercomFrameTooLargeError)) throw error;
+              writeMessage(socket, { type: "sessions", requestId, sessions: [], error: "Intercom session list is too large" });
+            }
+          })
+          .catch((error) => socket.destroy(error instanceof Error ? error : new Error(String(error))));
         break;
       }
 
@@ -820,13 +829,9 @@ class IntercomBroker {
               this.writeDeliveryFailure(socket, message.id, capacityFailure, "E_ASK_CAPACITY");
               break;
             }
-            this.addAskEdge(message, fromSession, target, brokerReceivedAt);
           }
-          const deliveredMessage: Message = {
-            ...message,
-            brokerReceivedAt,
-            brokerDeliveredAt: Date.now(),
-          };
+          const frame = this.prepareDeliveryFrame(socket, fromSession.info, message, brokerReceivedAt);
+          if (!frame) break;
           if (message.supersedes) {
             const control: MessageControl = {
               action: "supersede",
@@ -841,12 +846,9 @@ class IntercomBroker {
             });
             this.updateDeliveryRecord(currentKey, message.supersedes, "failed", `Superseded by ${message.id}`, "E_DELIVERY_SUPERSEDED");
           }
+          if (!this.writeDeliveryFrame(socket, target.socket, message.id, frame)) break;
+          if (message.expectsReply) this.addAskEdge(message, fromSession, target, brokerReceivedAt);
           this.messageReceiptRoutes.set(message.id, { from: currentKey, to: target.key, ...(message.expectsReply ? { expectsReply: true } : {}), createdAt: brokerReceivedAt });
-          writeMessage(target.socket, {
-            type: "message",
-            from: fromSession.info,
-            message: deliveredMessage,
-          });
           this.completeSocketDelivery(socket, currentKey, fromSession.scopeId, target, message, fingerprint);
           break;
         }
@@ -880,19 +882,12 @@ class IntercomBroker {
             this.writeDeliveryFailure(socket, message.id, "Target session is not currently connected; blocking asks are not queued", "E_TARGET_DISCONNECTED");
             break;
           }
+          const frame = this.prepareDeliveryFrame(socket, fromSession.info, message, brokerReceivedAt);
+          if (!frame) break;
           const liveMailboxTarget = this.findUniqueLiveSessionForDisconnectedSession(disconnectedTarget, currentKey);
           if (liveMailboxTarget) {
-            const deliveredMessage: Message = {
-              ...message,
-              brokerReceivedAt,
-              brokerDeliveredAt: Date.now(),
-            };
+            if (!this.writeDeliveryFrame(socket, liveMailboxTarget.socket, message.id, frame)) break;
             this.messageReceiptRoutes.set(message.id, { from: currentKey, to: liveMailboxTarget.key, createdAt: brokerReceivedAt });
-            writeMessage(liveMailboxTarget.socket, {
-              type: "message",
-              from: fromSession.info,
-              message: deliveredMessage,
-            });
             this.completeSocketDelivery(socket, currentKey, fromSession.scopeId, liveMailboxTarget, message, fingerprint);
             break;
           }
@@ -1008,13 +1003,14 @@ class IntercomBroker {
         }
         const session = this.sessions.get(currentKey);
         if (session?.socket === socket) {
+          const info = { ...session.info };
           let changed = false;
           if (clientMessage.name !== undefined) {
             if (typeof clientMessage.name !== "string") {
               throw new Error("Invalid presence name");
             }
-            if (session.info.name !== clientMessage.name) {
-              session.info.name = clientMessage.name;
+            if (info.name !== clientMessage.name) {
+              info.name = clientMessage.name;
               changed = true;
             }
           }
@@ -1022,8 +1018,8 @@ class IntercomBroker {
             if (typeof clientMessage.runtimeFallbackAlias !== "boolean") {
               throw new Error("Invalid presence runtimeFallbackAlias");
             }
-            if (session.info.runtimeFallbackAlias !== clientMessage.runtimeFallbackAlias) {
-              session.info.runtimeFallbackAlias = clientMessage.runtimeFallbackAlias;
+            if (info.runtimeFallbackAlias !== clientMessage.runtimeFallbackAlias) {
+              info.runtimeFallbackAlias = clientMessage.runtimeFallbackAlias;
               changed = true;
             }
           }
@@ -1031,8 +1027,8 @@ class IntercomBroker {
             if (typeof clientMessage.status !== "string") {
               throw new Error("Invalid presence status");
             }
-            if (session.info.status !== clientMessage.status) {
-              session.info.status = clientMessage.status;
+            if (info.status !== clientMessage.status) {
+              info.status = clientMessage.status;
               changed = true;
             }
           }
@@ -1040,8 +1036,8 @@ class IntercomBroker {
             if (typeof clientMessage.model !== "string") {
               throw new Error("Invalid presence model");
             }
-            if (session.info.model !== clientMessage.model) {
-              session.info.model = clientMessage.model;
+            if (info.model !== clientMessage.model) {
+              info.model = clientMessage.model;
               changed = true;
             }
           }
@@ -1050,40 +1046,41 @@ class IntercomBroker {
           // the stale-high value forward), undefined leaves the field untouched.
           if (clientMessage.contextPct !== undefined) {
             if (clientMessage.contextPct === null) {
-              if (session.info.contextPct !== undefined) { delete session.info.contextPct; changed = true; }
+              if (info.contextPct !== undefined) { delete info.contextPct; changed = true; }
             } else if (typeof clientMessage.contextPct !== "number") {
               throw new Error("Invalid presence contextPct");
-            } else if (session.info.contextPct !== clientMessage.contextPct) {
-              session.info.contextPct = clientMessage.contextPct;
+            } else if (info.contextPct !== clientMessage.contextPct) {
+              info.contextPct = clientMessage.contextPct;
               changed = true;
             }
           }
           if (clientMessage.contextTokens !== undefined) {
             if (clientMessage.contextTokens === null) {
-              if (session.info.contextTokens !== undefined) { delete session.info.contextTokens; changed = true; }
+              if (info.contextTokens !== undefined) { delete info.contextTokens; changed = true; }
             } else if (typeof clientMessage.contextTokens !== "number") {
               throw new Error("Invalid presence contextTokens");
-            } else if (session.info.contextTokens !== clientMessage.contextTokens) {
-              session.info.contextTokens = clientMessage.contextTokens;
+            } else if (info.contextTokens !== clientMessage.contextTokens) {
+              info.contextTokens = clientMessage.contextTokens;
               changed = true;
             }
           }
           if (clientMessage.contextWindow !== undefined) {
             if (clientMessage.contextWindow === null) {
-              if (session.info.contextWindow !== undefined) { delete session.info.contextWindow; changed = true; }
+              if (info.contextWindow !== undefined) { delete info.contextWindow; changed = true; }
             } else if (typeof clientMessage.contextWindow !== "number") {
               throw new Error("Invalid presence contextWindow");
-            } else if (session.info.contextWindow !== clientMessage.contextWindow) {
-              session.info.contextWindow = clientMessage.contextWindow;
+            } else if (info.contextWindow !== clientMessage.contextWindow) {
+              info.contextWindow = clientMessage.contextWindow;
               changed = true;
             }
           }
           const now = Date.now();
-          session.info.lastActivity = now;
+          info.lastActivity = now;
           if (changed || now - session.lastPresenceBroadcastAt >= PRESENCE_HEARTBEAT_MS) {
+            if (!this.broadcast({ type: "presence_update", session: info }, currentKey, session.scopeId)) break;
             session.lastPresenceBroadcastAt = now;
-            this.broadcast({ type: "presence_update", session: session.info }, currentKey, session.scopeId);
           }
+          session.info = info;
         }
         break;
       }
@@ -1133,6 +1130,26 @@ class IntercomBroker {
         this.mailboxMessages.splice(index, 1);
       }
     }
+  }
+
+  private prepareDeliveryFrame(socket: net.Socket, from: SessionInfo, message: Message, brokerReceivedAt: number): Buffer | undefined {
+    try {
+      return encodeFrame({ type: "message", from, message: { ...message, brokerReceivedAt, brokerDeliveredAt: Date.now() } });
+    } catch (error) {
+      if (!(error instanceof IntercomFrameTooLargeError)) throw error;
+      this.writeDeliveryFailure(socket, message.id, MESSAGE_TOO_LARGE_REASON, "E_MESSAGE_TOO_LARGE");
+      return undefined;
+    }
+  }
+
+  private writeDeliveryFrame(sender: net.Socket, target: net.Socket, messageId: string, frame: Buffer): boolean {
+    try {
+      if (writeFrame(target, frame)) return true;
+    } catch (error) {
+      target.destroy(error instanceof Error ? error : new Error(String(error)));
+    }
+    this.writeDeliveryFailure(sender, messageId, "Target session socket write failed", "E_TARGET_WRITE");
+    return false;
   }
 
   private queueMailboxMessage(from: ConnectedSession, target: DisconnectedSession, message: Message, brokerReceivedAt: number): void {
@@ -1366,19 +1383,14 @@ class IntercomBroker {
       }
 
       this.mailboxMessages.splice(index, 1);
-      const edge = this.askEdges.get(entry.message.id);
-      if (edge?.to === entry.targetKey) {
-        edge.to = session.key;
+      try {
+        const deliveredMessage: Message = { ...entry.message, brokerDeliveredAt: Date.now() };
+        writeMessage(session.socket, { type: "message", from: entry.from, message: deliveredMessage });
+      } catch (error) {
+        if (!(error instanceof IntercomFrameTooLargeError)) throw error;
+        this.updateDeliveryRecord(entry.fromKey, entry.message.id, "failed", MESSAGE_TOO_LARGE_REASON, "E_MESSAGE_TOO_LARGE");
+        continue;
       }
-      const deliveredMessage: Message = {
-        ...entry.message,
-        brokerDeliveredAt: Date.now(),
-      };
-      writeMessage(session.socket, {
-        type: "message",
-        from: entry.from,
-        message: deliveredMessage,
-      });
       this.messageReceiptRoutes.set(entry.message.id, {
         from: entry.fromKey,
         to: session.key,
@@ -1573,12 +1585,24 @@ class IntercomBroker {
     );
   }
 
-  private broadcast(msg: BrokerMessage, exclude?: string, scopeId?: string): void {
+  private broadcast(msg: BrokerMessage, exclude?: string, scopeId?: string): boolean {
+    let frame: Buffer;
+    try {
+      frame = encodeFrame(msg);
+    } catch (error) {
+      if (!(error instanceof IntercomFrameTooLargeError)) throw error;
+      return false;
+    }
     for (const [id, session] of this.sessions) {
       if (id !== exclude && sameScope(session.scopeId, scopeId)) {
-        writeMessage(session.socket, msg);
+        try {
+          writeFrame(session.socket, frame);
+        } catch (error) {
+          session.socket.destroy(error instanceof Error ? error : new Error(String(error)));
+        }
       }
     }
+    return true;
   }
 
   private validateExtensionCapability(cap: unknown): cap is ExtensionCapability {

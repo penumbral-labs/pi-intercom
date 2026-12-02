@@ -20,6 +20,8 @@ import type {
   SessionRegistration,
 } from "../types.ts";
 
+class SessionListError extends Error {}
+
 interface SendOptions {
   text: string;
   attachments?: Attachment[];
@@ -141,6 +143,7 @@ export class IntercomClient extends EventEmitter {
     try {
       await this.listSessions({ timeoutMs: getLivenessTimeoutMs() });
     } catch (error) {
+      if (error instanceof SessionListError) return;
       // A timeout or write error means the socket is half-open: the broker is
       // gone but the OS never delivered a close event. Destroy the socket so
       // the onClose handler emits "disconnected" and the extension reconnects.
@@ -359,7 +362,7 @@ export class IntercomClient extends EventEmitter {
       }
 
       case "sessions": {
-        const { requestId, sessions } = brokerMessage;
+        const { requestId, sessions, error } = brokerMessage;
         if (typeof requestId !== "string" || !Array.isArray(sessions) || !sessions.every(isSessionInfo)) {
           throw new Error("Invalid sessions message");
         }
@@ -371,7 +374,8 @@ export class IntercomClient extends EventEmitter {
         }
 
         this.pendingLists.delete(requestId);
-        pending.resolve(sessions);
+        if (typeof error === "string") pending.reject(new SessionListError(error));
+        else pending.resolve(sessions);
         break;
       }
 

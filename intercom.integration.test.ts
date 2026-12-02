@@ -10,6 +10,7 @@ import type { Component, TuiMouseEvent } from "@earendil-works/pi-tui";
 import type { MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { InlineMessageComponent } from "./ui/inline-message.ts";
 import { ReplyTracker } from "./reply-tracker.ts";
+import { MAX_FRAME_BYTES } from "./broker/framing.ts";
 import type { BrokerMessage, Message, SessionInfo } from "./types.ts";
 import type { SendResult } from "./broker/client.ts";
 import {
@@ -503,8 +504,10 @@ async function setupClients() {
       cleanup: async () => {
         await planner.disconnect().catch(() => undefined);
         await orchestrator.disconnect().catch(() => undefined);
-        broker.kill("SIGTERM");
-        await once(broker, "exit").catch(() => undefined);
+        if (broker.exitCode === null && broker.signalCode === null) {
+          broker.kill("SIGTERM");
+          await once(broker, "exit").catch(() => undefined);
+        }
       },
     };
   } catch (error) {
@@ -1730,6 +1733,70 @@ test("broker coalesces no-op presence floods", { concurrency: false }, async () 
     assert.equal(updates.length, 1);
   } finally {
     await worker.disconnect().catch(() => undefined);
+    await cleanup();
+  }
+});
+
+test("broker refuses oversized wrapped sends before tracking an ask", { concurrency: false }, async () => {
+  const { planner, orchestrator, cleanup } = await setupClients();
+  try {
+    const from = await waitForSessionId(orchestrator, planner.sessionId!);
+    const target = await waitForSessionId(planner, orchestrator.sessionId!);
+    const message = { id: "oversized-wrapped-ask", timestamp: Date.now(), expectsReply: true, content: { text: "" } };
+    const send = { type: "send", to: target.id, targetId: target.id, targetEpoch: target.endpointEpoch, message };
+    const wrapped = { type: "message", from, message: { ...message, brokerReceivedAt: Date.now(), brokerDeliveredAt: Date.now() } };
+    const text = "x".repeat(MAX_FRAME_BYTES - Buffer.byteLength(JSON.stringify(wrapped)) + 1);
+    message.content.text = text;
+    assert.ok(Buffer.byteLength(JSON.stringify(send)) <= MAX_FRAME_BYTES);
+    const oversized = await planner.send(target.id, { messageId: message.id, text, expectsReply: true });
+    assert.equal(oversized.delivered, false);
+    assert.equal(oversized.code, "E_MESSAGE_TOO_LARGE");
+    assert.equal(planner.isConnected(), true);
+    assert.equal(orchestrator.isConnected(), true);
+    const reverse = await orchestrator.send(from.id, { text: "No undelivered ask blocks this", expectsReply: true });
+    assert.equal(reverse.delivered, true);
+    const normal = await planner.send(target.id, { text: "still connected" });
+    assert.equal(normal.delivered, true);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("broker contains an oversized presence broadcast without poisoning list or disconnecting peers", { concurrency: false }, async () => {
+  const { planner, orchestrator, cleanup } = await setupClients();
+  const raw = await connectRawRegistered("large-presence", "large-presence");
+  try {
+    const status = "x".repeat(MAX_FRAME_BYTES - Buffer.byteLength(JSON.stringify({ type: "presence", status: "" })));
+    const presence = once(planner, "presence_update", { signal: AbortSignal.timeout(1000) }) as Promise<[SessionInfo]>;
+    raw.writeMessage(raw.socket, { type: "presence", status });
+    raw.writeMessage(raw.socket, { type: "presence", status: "normal" });
+    assert.equal((await presence)[0].status, "normal");
+    assert.equal((await waitForSessionId(orchestrator, "large-presence")).status, "normal");
+    assert.equal(planner.isConnected(), true);
+    assert.equal(orchestrator.isConnected(), true);
+  } finally {
+    raw.socket.destroy();
+    await cleanup();
+  }
+});
+
+test("broker returns an oversized list error without disconnecting clients", { concurrency: false }, async () => {
+  const { planner, orchestrator, cleanup } = await setupClients();
+  try {
+    const status = "x".repeat(550_000);
+    const plannerUpdate = once(orchestrator, "presence_update");
+    planner.updatePresence({ status });
+    await plannerUpdate;
+    const orchestratorUpdate = once(planner, "presence_update");
+    orchestrator.updatePresence({ status });
+    await orchestratorUpdate;
+    await assert.rejects(planner.listSessions({ timeoutMs: 1000 }), /too large/);
+    const recovered = once(planner, "presence_update");
+    orchestrator.updatePresence({ status: "normal" });
+    await recovered;
+    assert.equal((await waitForSessionId(planner, orchestrator.sessionId!)).status, "normal");
+    assert.equal(orchestrator.isConnected(), true);
+  } finally {
     await cleanup();
   }
 });

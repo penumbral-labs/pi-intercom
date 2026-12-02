@@ -186,7 +186,7 @@ export type ClientMessage =
 
 export type BrokerMessage =
   | { type: "registered"; sessionId: string; features?: string[] }
-  | { type: "sessions"; requestId: string; sessions: SessionInfo[] }
+  | { type: "sessions"; requestId: string; sessions: SessionInfo[]; error?: string }
   | { type: "message"; from: SessionInfo; message: Message }
   | { type: "presence_update"; session: SessionInfo }
   | { type: "session_joined"; session: SessionInfo }
