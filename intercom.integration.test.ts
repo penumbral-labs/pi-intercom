@@ -3590,6 +3590,61 @@ test("switching pools expires held inbound work on its original connection (PR5-
   }
 });
 
+test("switching A to B to A acknowledges redelivery without injecting again (I2H-reviewer-5)", { concurrency: false }, async (t) => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { planner, cleanup } = await setupClients();
+  const otherPool = new IntercomClient();
+  const workerId = "pool-redelivery-worker-id";
+  const worker = createExtensionHarness("pool-redelivery-worker", { sessionId: workerId, hasUI: true, ui: { notify: () => undefined } });
+  const offline = new IntercomClient();
+  const messageId = "pool-redelivery-id";
+  const otherMessageId = "pool-redelivery-other-id";
+  const receiptsA: string[] = [];
+  const receiptsB: string[] = [];
+  const unsubscribeA = planner.onMessageReceipt((_from, receipt) => { if (receipt.messageId === messageId) receiptsA.push(receipt.status); });
+  const unsubscribeB = otherPool.onMessageReceipt((_from, receipt) => { if (receipt.messageId === otherMessageId) receiptsB.push(receipt.status); });
+  try {
+    await withIntercomScope(undefined, async () => {
+      await connectClientWithScope(otherPool, "redelivery-b", planner.sessionId!, "planner");
+      await connectClientWithScope(offline, undefined, workerId, "pool-redelivery-worker");
+      await offline.disconnect();
+      await waitForNoSessionId(planner, workerId);
+      assert.equal((await planner.send(workerId, { messageId, text: "Accepted in A" })).delivery, "queued");
+      piIntercomExtension(worker.pi as never);
+
+      const sendMessageReceipt = IntercomClient.prototype.sendMessageReceipt;
+      const dropProof = t.mock.method(IntercomClient.prototype, "sendMessageReceipt", function (this: IntercomClient, receipt: Parameters<IntercomClient["sendMessageReceipt"]>[0]) {
+        if (receipt.messageId !== messageId) sendMessageReceipt.call(this, receipt);
+      });
+      try {
+        await worker.emitLifecycle("session_start");
+        await waitForCondition(() => worker.sentMessages.length > 0, "original A delivery injected");
+        assert.deepEqual(receiptsA, []);
+      } finally {
+        dropProof.mock.restore();
+      }
+
+      const switchPool = worker.commands.get("intercom-pool")!;
+      await switchPool("redelivery-b", worker.ctx);
+      assert.equal((await otherPool.send(workerId, { messageId: otherMessageId, text: "Distinct delivery in B" })).delivery, "socket_delivered");
+      await waitForCondition(() => receiptsB.includes("injected"), "B delivery injected");
+      await switchPool("default", worker.ctx);
+      await waitForCondition(() => receiptsA.includes("acknowledged"), "A redelivery acknowledged");
+      await planner.listSessions();
+      assert.deepEqual({
+        accepted: worker.sentMessages.map(({ message }) => (message.details as { message: Message }).message.content.text),
+        receiptsA,
+      }, { accepted: ["Accepted in A", "Distinct delivery in B"], receiptsA: ["acknowledged"] });
+    });
+  } finally {
+    unsubscribeA();
+    unsubscribeB();
+    await worker.emitLifecycle("session_shutdown");
+    await Promise.all([offline.disconnect(), otherPool.disconnect()]);
+    await cleanup();
+  }
+});
+
 test("alias names the current session, opens the local input menu, and appears in intercom displays", { concurrency: false }, async () => {
   const { planner, orchestrator, cleanup } = await setupClients();
   const { default: piIntercomExtension } = await import("./index.ts");

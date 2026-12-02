@@ -873,13 +873,12 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     replyTracker.dismissPendingAsk(messageId);
     dropHeldInboundMessage(messageId, { status: "acknowledged", detail: "answered before injection" });
   }
-  function hasSeenInboundMessage(from: SessionInfo, message: Message, now = Date.now()): boolean {
+  function hasSeenInboundMessage(key: string, now: number): boolean {
     for (const [key, seenAt] of seenInboundMessages) {
       if (now - seenAt > INBOUND_MESSAGE_DEDUPE_RETENTION_MS) {
         seenInboundMessages.delete(key);
       }
     }
-    const key = inboundMessageKey(from.id, message.id);
     if (seenInboundMessages.has(key)) {
       return true;
     }
@@ -1595,7 +1594,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       heldInboundTimer.unref();
     }
   }
-  function handleIncomingMessage(receiptClient: IntercomClient, ctx: ExtensionContext, from: SessionInfo, message: Message, detachAccepted?: boolean): void {
+  function handleIncomingMessage(receiptClient: IntercomClient, ctx: ExtensionContext, from: SessionInfo, message: Message, scopeId: string | undefined, detachAccepted?: boolean): void {
     const messageGeneration = runtimeGeneration;
     const liveContext = getLiveContext(ctx, messageGeneration);
     if (!liveContext) {
@@ -1613,7 +1612,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     }
     const inboundKey = inboundMessageKey(from.id, message.id);
     if (detachPendingMessages.has(inboundKey)) return;
-    const seenAt = seenInboundMessages.get(inboundKey);
+    const acceptedKey = JSON.stringify([scopeId, from.id, message.id]);
+    const seenAt = seenInboundMessages.get(acceptedKey);
     const alreadyAccepted = seenAt !== undefined && Date.now() - seenAt <= INBOUND_MESSAGE_DEDUPE_RETENTION_MS;
     const detachRoute = detachAccepted === undefined && !matchesReplyWaiter && !alreadyAccepted && agentRunning && !liveContext.isIdle()
       ? findBrokerDetachRoute(from.id)
@@ -1624,7 +1624,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       void requestSubagentDetach(detachRoute, messageGeneration).then((accepted) => {
         if (detachPendingMessages.get(inboundKey) !== pending || !getLiveContext(liveContext, messageGeneration)) return;
         detachPendingMessages.delete(inboundKey);
-        handleIncomingMessage(receiptClient, liveContext, from, message, accepted);
+        handleIncomingMessage(receiptClient, liveContext, from, message, scopeId, accepted);
       });
       return;
     }
@@ -1635,7 +1635,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       return;
     }
     const receiverReceivedAt = Date.now();
-    if (hasSeenInboundMessage(from, message, receiverReceivedAt)) {
+    if (hasSeenInboundMessage(acceptedKey, receiverReceivedAt)) {
       emitMessageReceipt(receiptClient, message.id, "acknowledged", "duplicate message id suppressed");
       return;
     }
@@ -1667,7 +1667,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       deliverIncomingBrokerMessage(entry, liveContext, messageGeneration);
     }
   }
-  function attachClientHandlers(nextClient: IntercomClient): void {
+  function attachClientHandlers(nextClient: IntercomClient, scopeId: string | undefined): void {
     nextClient.onBrokerMessage((message: BrokerMessage) => {
       if (client !== nextClient) return;
       switch (message.type) {
@@ -1751,7 +1751,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         emitMessageReceipt(nextClient, message.id, "expired", "session context no longer active on receipt");
         return;
       }
-      handleIncomingMessage(nextClient, liveContext, from, message);
+      handleIncomingMessage(nextClient, liveContext, from, message, scopeId);
     });
     nextClient.on("disconnected", (error: Error) => {
       if (client !== nextClient) {
@@ -1829,10 +1829,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     const nextReconnectPromise = (async () => {
       const nextClient = new IntercomClient();
       client = nextClient;
-      attachClientHandlers(nextClient);
       let retryAfterFailure = false;
       try {
         await spawnBrokerIfNeeded(config.brokerCommand, config.brokerArgs);
+        attachClientHandlers(nextClient, getIntercomScopeId());
         await nextClient.connect(buildRegistration(), currentIntercomSessionId ?? currentSessionId);
         if (!getLiveContext(contextAtStart, generationAtStart)) {
           await nextClient.disconnect();
@@ -3489,7 +3489,6 @@ Usage:
     clearStartupConnectTimer();
     clearReconnectTimer();
     discardIncomingWork("intercom pool changed before injection");
-    seenInboundMessages.clear();
     failPendingOutboxRequests(commandGeneration, "session_ended", "Intercom pool changed");
     markLocalExtensionsDisconnected(true);
     await previousClient?.disconnect().catch(() => undefined);
