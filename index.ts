@@ -850,6 +850,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
   const replyTracker = new ReplyTracker();
 
   const seenInboundMessages = new Map<string, number>();
+  const detachPendingMessages = new Map<string, Message>();
+  const inboundMessageKey = (senderId: string, messageId: string) => `${senderId}\0${messageId}`;
   const latestOutboundReceipts = new Map<string, { status: MessageReceiptStatus; timestamp: number; detail?: string }>();
   const outboxRequestIds = new Set<string>();
   const pendingOutboxRequests = new Map<string, PendingOutboxRequest>();
@@ -863,7 +865,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         seenInboundMessages.delete(key);
       }
     }
-    const key = `${from.id}\0${message.id}`;
+    const key = inboundMessageKey(from.id, message.id);
     if (seenInboundMessages.has(key)) {
       return true;
     }
@@ -887,12 +889,17 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       // Receipts are diagnostics; message handling should not fail when the sender disconnects.
     }
   }
-  function handleMessageControl(control: MessageControl): void {
+  function handleMessageControl(from: SessionInfo, control: MessageControl): void {
     replyTracker.dismissPendingAsk(control.messageId);
     const supersededDetail = control.supersededBy ? `superseded by ${control.supersededBy}` : undefined;
-    if (dropHeldInboundMessage(control.messageId, control.action === "cancel"
-      ? { status: "cancelled", detail: "dropped before injection" }
-      : { status: "superseded", detail: supersededDetail })) return;
+    const receipt = control.action === "cancel"
+      ? { status: "cancelled" as const, detail: "dropped before injection" }
+      : { status: "superseded" as const, detail: supersededDetail };
+    if (detachPendingMessages.delete(inboundMessageKey(from.id, control.messageId))) {
+      emitMessageReceipt(control.messageId, receipt.status, receipt.detail);
+      return;
+    }
+    if (dropHeldInboundMessage(control.messageId, receipt)) return;
     if (control.action === "cancel") {
       emitMessageReceipt(control.messageId, "cancellation_requested", "message may already be injected or processed");
       return;
@@ -1580,13 +1587,18 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       emitMessageReceipt(message.id, "acknowledged", "stale reply suppressed");
       return;
     }
-    const seenAt = seenInboundMessages.get(`${from.id}\0${message.id}`);
+    const inboundKey = inboundMessageKey(from.id, message.id);
+    if (detachPendingMessages.has(inboundKey)) return;
+    const seenAt = seenInboundMessages.get(inboundKey);
     const alreadyAccepted = seenAt !== undefined && Date.now() - seenAt <= INBOUND_MESSAGE_DEDUPE_RETENTION_MS;
     const detachRoute = detachAccepted === undefined && !matchesReplyWaiter && !alreadyAccepted && agentRunning && !liveContext.isIdle()
       ? findBrokerDetachRoute(from.id)
       : undefined;
     if (detachRoute) {
+      detachPendingMessages.set(inboundKey, message);
       void requestSubagentDetach(detachRoute, messageGeneration).then((accepted) => {
+        if (detachPendingMessages.get(inboundKey) !== message) return;
+        detachPendingMessages.delete(inboundKey);
         if (getLiveContext(liveContext, messageGeneration)) handleIncomingMessage(liveContext, from, message, accepted);
       });
       return;
@@ -1689,7 +1701,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
           });
           break;
         case "message_control":
-          handleMessageControl(message.control);
+          handleMessageControl(message.from, message.control);
           break;
         case "session_joined":
           for (const namespace of localExtensions.keys()) {
@@ -2272,6 +2284,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     lastPresenceName = initialPresenceIdentity.name;
     lastPresenceRuntimeFallbackAlias = initialPresenceIdentity.runtimeFallbackAlias;
     agentRunning = false;
+    detachPendingMessages.clear();
     expireHeldInboundMessages("session replaced before injection");
     activeTools.clear();
     liveSubagentRuns.clear();
@@ -2426,6 +2439,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     replyTracker.reset();
     staleAsks.clear();
     agentRunning = false;
+    detachPendingMessages.clear();
     expireHeldInboundMessages("session shut down before injection");
     activeTools.clear();
     liveSubagentRuns.clear();

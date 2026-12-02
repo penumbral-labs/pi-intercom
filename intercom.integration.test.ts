@@ -6305,6 +6305,65 @@ for (const outcome of ["accepted", "refused", "timeout"] as const) {
   });
 }
 
+for (const action of ["cancel", "supersede"] as const) {
+  test(`broker ${action} suppresses an ask while the receiver waits for detach`, { concurrency: false }, async () => {
+    await withIntercomConfig({ busyDelivery: "human-first" }, async () => {
+      const { default: piIntercomExtension } = await import("./index.ts");
+      const { createMessageReader } = await import("./broker/framing.ts");
+      const { planner, cleanup } = await setupClients();
+      const child = await connectRawRegistered("subagent-review-worker-run-42-1", "pending-detach-child");
+      let idle = true;
+      const harness = createExtensionHarness("pending-detach-parent", { hasUI: true, isIdle: () => idle });
+      const fake = fakeForegroundDetach(harness, undefined);
+      const messageId = `detach-pending-${action}`;
+      const receipts: string[] = [];
+      child.socket.on("data", createMessageReader((value) => {
+        const frame = value as BrokerMessage;
+        if (frame.type === "message_receipt" && frame.receipt.messageId === messageId) receipts.push(frame.receipt.status);
+      }, (error) => { throw error; }));
+      try {
+        piIntercomExtension(harness.pi as never, "1.2.0");
+        await harness.emitLifecycle("session_start");
+        const parent = await waitForSessionByName(planner, "pending-detach-parent");
+        await harness.emitLifecycle("agent_start");
+        idle = false;
+        await harness.emitLifecycle("tool_execution_start", { toolCallId: "pending-detach-tool", toolName: "subagent" });
+        fake.lifecycle("started");
+        child.writeMessage(child.socket, {
+          type: "send", to: parent.id,
+          message: { id: messageId, content: { text: "Outstanding child question" }, timestamp: Date.now(), expectsReply: true },
+        });
+        await waitForCondition(() => fake.requests.length === 1, "detach request");
+        fake.lifecycle("completed"); // No detach is needed for the replacement message.
+        if (action === "cancel") {
+          child.writeMessage(child.socket, { type: "cancel_message", messageId });
+        } else {
+          child.writeMessage(child.socket, {
+            type: "send", to: parent.id,
+            message: { id: "detach-replacement", content: { text: "Replacement" }, timestamp: Date.now(), supersedes: messageId },
+          });
+        }
+        await waitForCondition(() => receipts.length > 0, "control receipt before detach response");
+        harness.pi.events.emit("pi-intercom:detach-response", { ...(fake.requests[0] as object), accepted: action === "cancel" });
+        assert.equal((await planner.send(parent.id, { text: "After detach response" })).delivered, true);
+
+        const pending = await harness.tools.find((tool) => tool.name === "intercom")!.execute("pending-detach", { action: "pending" }, new AbortController().signal, undefined, harness.ctx);
+        idle = true;
+        await harness.emitLifecycle("agent_end");
+        assert.deepEqual({
+          receipts,
+          injected: harness.sentMessages.some(({ message }) => (message.details as { message?: Message })?.message?.id === messageId),
+          pending: pending.content[0]?.text.includes(messageId),
+        }, { receipts: [action === "cancel" ? "cancelled" : "superseded"], injected: false, pending: false });
+      } finally {
+        await harness.emitLifecycle("session_shutdown");
+        child.socket.destroy();
+        await cleanup();
+      }
+    });
+  });
+}
+
 test("foreground control relay requests a child detach before delivering locally", { concurrency: false }, async () => {
   const { default: piIntercomExtension } = await import("./index.ts");
   const { cleanup } = await setupClients();
