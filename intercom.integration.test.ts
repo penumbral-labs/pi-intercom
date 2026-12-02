@@ -5096,6 +5096,43 @@ test("broker ignores a cancelled successor's late proof when a replacement reser
   }
 });
 
+test("broker rolls back only the superseded successor after a terminal receipt at the ask cap", { concurrency: false }, async () => {
+  const { asker, responder, askerMessages, predecessor, count, prove, handoff, close } = await setupFullAskHandoff("superseded-handoff");
+  try {
+    const successor = "superseded-handoff-successor";
+    const original = handoff(successor);
+    void original.catch(() => undefined);
+    await waitForReplyMessage(askerMessages, successor);
+    assert.equal(count(), 513);
+
+    const control = "superseded-handoff-control";
+    const supersede = responder.send(asker.sessionId!, { messageId: control, text: "Withdraw my question", supersedes: successor });
+    void supersede.catch(() => undefined);
+    await waitForReplyMessage(askerMessages, control);
+    asker.sendMessageReceipt({ messageId: successor, status: "superseded", timestamp: Date.now() });
+    prove(asker, control);
+    assert.equal((await supersede).delivered, true);
+    assert.equal((await original).code, "E_DELIVERY_SUPERSEDED");
+    assert.equal(existsSync(pendingAskRecordPath(predecessor)), true);
+    assert.equal(existsSync(pendingAskRecordPath(successor)), false);
+    assert.equal(count(), 512);
+
+    const replacement = "superseded-handoff-replacement";
+    const next = handoff(replacement);
+    void next.catch(() => undefined);
+    await waitForReplyMessage(askerMessages, replacement);
+    prove(asker, successor);
+    await asker.listSessions();
+    assert.equal(existsSync(pendingAskRecordPath(predecessor)), true);
+    prove(asker, replacement);
+    assert.equal((await next).delivered, true);
+    assert.equal(existsSync(pendingAskRecordPath(predecessor)), false);
+    assert.equal(count(), 512);
+  } finally {
+    await close();
+  }
+});
+
 test("broker requires a receipt-capable target only for reply-and-ask handoffs at the global cap", { concurrency: false }, async () => {
   const { asker, responder, askerMessages, responderMessages, predecessor, count, prove, handoff, chain, close } = await setupFullAskHandoff("plain-handoff", false);
   try {
@@ -6393,16 +6430,20 @@ for (const action of ["cancel", "supersede"] as const) {
     await withIntercomConfig({ busyDelivery: "human-first" }, async () => {
       const { default: piIntercomExtension } = await import("./index.ts");
       const { createMessageReader } = await import("./broker/framing.ts");
-      const { planner, cleanup } = await setupClients();
+      const { planner, cleanup } = await withEnv("PI_INTERCOM_RECEIPT_TIMEOUT_MS", "1500", setupClients);
       const child = await connectRawRegistered("subagent-review-worker-run-42-1", "pending-detach-child");
       let idle = true;
       const harness = createExtensionHarness("pending-detach-parent", { hasUI: true, isIdle: () => idle });
       const fake = fakeForegroundDetach(harness, undefined);
       const messageId = `detach-pending-${action}`;
       const receipts: string[] = [];
+      let cancelAcknowledged = false;
+      let originalFailure: Extract<BrokerMessage, { type: "delivery_failed" }> | undefined;
       child.socket.on("data", createMessageReader((value) => {
         const frame = value as BrokerMessage;
         if (frame.type === "message_receipt" && frame.receipt.messageId === messageId) receipts.push(frame.receipt.status);
+        if (frame.type === "delivery_failed" && frame.messageId === messageId) originalFailure = frame;
+        if (frame.type === "delivered" && frame.messageId === messageId && frame.delivery === undefined) cancelAcknowledged = true;
       }, (error) => { throw error; }));
       try {
         piIntercomExtension(harness.pi as never, "1.2.0");
@@ -6417,6 +6458,7 @@ for (const action of ["cancel", "supersede"] as const) {
           message: { id: messageId, content: { text: "Outstanding child question" }, timestamp: Date.now(), expectsReply: true },
         });
         await waitForCondition(() => fake.requests.length === 1, "detach request");
+        assert.equal(existsSync(pendingAskRecordPath(messageId)), true);
         fake.lifecycle("completed"); // No detach is needed for the replacement message.
         if (action === "cancel") {
           child.writeMessage(child.socket, { type: "cancel_message", messageId });
@@ -6438,6 +6480,15 @@ for (const action of ["cancel", "supersede"] as const) {
           injected: harness.sentMessages.some(({ message }) => (message.details as { message?: Message })?.message?.id === messageId),
           pending: pending.content[0]?.text.includes(messageId),
         }, { receipts: [action === "cancel" ? "cancelled" : "superseded"], injected: false, pending: false });
+
+        await waitForCondition(() => originalFailure !== undefined, "original send result");
+        assert.ok(originalFailure);
+        const { code, delivery, outcomeKnown, retryable } = originalFailure;
+        assert.deepEqual({ code, delivery, outcomeKnown, retryable, cancelAcknowledged, askRecordExists: existsSync(pendingAskRecordPath(messageId)) }, {
+          code: action === "cancel" ? "E_DELIVERY_CANCELLED" : "E_DELIVERY_SUPERSEDED",
+          delivery: "failed", outcomeKnown: true, retryable: false,
+          cancelAcknowledged: action === "cancel", askRecordExists: false,
+        });
       } finally {
         await harness.emitLifecycle("session_shutdown");
         child.socket.destroy();

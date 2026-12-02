@@ -96,7 +96,8 @@ interface PendingReceipt {
   targetSocket: net.Socket;
   scopeId?: string;
   replyTo?: string;
-  reservedAsk?: { edge: AskEdge; predecessor: AskEdge; route: MessageReceiptRoute };
+  askEdge?: AskEdge;
+  reservedAsk?: { predecessor: AskEdge; route: MessageReceiptRoute };
   demoted?: "late_reply";
   timer: NodeJS.Timeout;
 }
@@ -981,7 +982,11 @@ class IntercomBroker {
         if (RECEIPT_PROOF_STATUSES.has(receipt.status)) {
           this.confirmPendingReceipt(deliveryKey, socket);
         } else if (receipt.status === "expired") {
-          this.rejectPendingReceipt(deliveryKey, socket, forwardedDetail ?? "Receiver refused the message");
+          this.rejectPendingReceipt(deliveryKey, socket, forwardedDetail ?? "Receiver refused the message", "E_RECEIVER_REFUSED");
+        } else if (receipt.status === "cancelled") {
+          this.rejectPendingReceipt(deliveryKey, socket, "Receiver confirmed cancellation", "E_DELIVERY_CANCELLED");
+        } else if (receipt.status === "superseded") {
+          this.rejectPendingReceipt(deliveryKey, socket, "Receiver confirmed supersession", "E_DELIVERY_SUPERSEDED");
         }
         if (sender && frame) writeFrame(sender.socket, frame);
         break;
@@ -1272,6 +1277,7 @@ class IntercomBroker {
       this.failPendingReceipt(key, `Receiver did not confirm receipt within ${RECEIPT_TIMEOUT_MS}ms`, "E_RECEIPT_TIMEOUT");
     }, RECEIPT_TIMEOUT_MS);
     timer.unref();
+    const askEdge = message.expectsReply ? this.askEdges.get(message.id) : undefined;
     this.pendingReceipts.set(key, {
       senderSocket,
       fromKey,
@@ -1279,8 +1285,8 @@ class IntercomBroker {
       targetSocket: target.socket,
       ...(scopeId ? { scopeId } : {}),
       ...(message.replyTo ? { replyTo: message.replyTo } : {}),
+      ...(askEdge ? { askEdge } : {}),
       ...(reservedPredecessor ? { reservedAsk: {
-        edge: this.askEdges.get(message.id)!,
         predecessor: reservedPredecessor,
         route: this.messageReceiptRoutes.get(message.id)!,
       } } : {}),
@@ -1299,34 +1305,34 @@ class IntercomBroker {
       this.updateDeliveryRecord(pending.fromKey, pending.messageId, "socket_delivered");
     }
     // Release the answered ask only now, so a retry of an unconfirmed reply still matches it.
-    const reservation = pending.reservedAsk;
-    if (!reservation) {
+    const { askEdge, reservedAsk } = pending;
+    if (!reservedAsk) {
       this.releaseReplyEdge(pending.replyTo, pending.scopeId);
-    } else if (this.askEdges.get(pending.messageId) === reservation.edge && reservation.edge.reservedFor !== undefined) {
-      const predecessorId = reservation.edge.reservedFor;
-      if (this.askEdges.get(predecessorId) !== reservation.predecessor) {
+    } else if (askEdge?.reservedFor !== undefined && this.askEdges.get(pending.messageId) === askEdge) {
+      const predecessorId = askEdge.reservedFor;
+      if (this.askEdges.get(predecessorId) !== reservedAsk.predecessor) {
         // The predecessor was removed independently. Its slot is no longer shared,
         // but only this successor's proof makes the successor chainable.
-        delete reservation.edge.reservedFor;
+        delete askEdge.reservedFor;
       } else if (this.reservedAskSuccessors.get(predecessorId) === pending.messageId) {
         this.deleteAskEdge(predecessorId);
-        delete reservation.edge.reservedFor;
+        delete askEdge.reservedFor;
       }
     }
     if (pending.senderSocket.writable) this.writeDeliverySuccess(pending.senderSocket, pending.messageId, "socket_delivered", pending.demoted);
   }
 
-  // An expired receipt before any proof means the receiver refused the message: a known, final failure.
-  private rejectPendingReceipt(key: string, receiverSocket: net.Socket, reason: string): void {
+  // A terminal refusal or drop before receipt proof is a known failure, not a timeout.
+  private rejectPendingReceipt(key: string, receiverSocket: net.Socket, reason: string, code: string): void {
     const pending = this.pendingReceipts.get(key);
     if (!pending || pending.targetSocket !== receiverSocket) return;
     clearTimeout(pending.timer);
     this.pendingReceipts.delete(key);
     if (this.deliveryRecords.get(key)?.state === "unknown") {
-      this.updateDeliveryRecord(pending.fromKey, pending.messageId, "failed", reason, "E_RECEIVER_REFUSED");
+      this.updateDeliveryRecord(pending.fromKey, pending.messageId, "failed", reason, code);
     }
-    if (!this.rollbackReservedAsk(pending)) this.releaseReplyEdge(pending.messageId, pending.scopeId);
-    if (pending.senderSocket.writable) this.writeDeliveryFailure(pending.senderSocket, pending.messageId, reason, "E_RECEIVER_REFUSED");
+    this.discardPendingReceiptAsk(pending);
+    if (pending.senderSocket.writable) this.writeDeliveryFailure(pending.senderSocket, pending.messageId, reason, code);
   }
 
   private failPendingReceipt(key: string, reason: string, code: string): void {
@@ -1336,18 +1342,16 @@ class IntercomBroker {
     this.pendingReceipts.delete(key);
     // An ordinary unconfirmed ask remains answerable. A reserved successor must
     // release its claim instead, leaving the original question available to retry.
-    this.rollbackReservedAsk(pending);
+    if (pending.reservedAsk) this.discardPendingReceiptAsk(pending);
     if (pending.senderSocket.writable) {
       writeMessage(pending.senderSocket, { type: "delivery_failed", messageId: pending.messageId, reason, delivery: "unknown", code, retryable: true, outcomeKnown: false });
     }
   }
 
-  private rollbackReservedAsk(pending: PendingReceipt): boolean {
-    const reservation = pending.reservedAsk;
-    if (!reservation) return false;
-    if (this.askEdges.get(pending.messageId) === reservation.edge) this.deleteAskEdge(pending.messageId);
-    if (this.messageReceiptRoutes.get(pending.messageId) === reservation.route) this.messageReceiptRoutes.delete(pending.messageId);
-    return true;
+  private discardPendingReceiptAsk(pending: PendingReceipt): void {
+    const { askEdge, reservedAsk, messageId } = pending;
+    if (askEdge && this.askEdges.get(messageId) === askEdge) this.deleteAskEdge(messageId);
+    if (reservedAsk && this.messageReceiptRoutes.get(messageId) === reservedAsk.route) this.messageReceiptRoutes.delete(messageId);
   }
 
   private settlePendingReceiptsForSocket(socket: net.Socket): void {

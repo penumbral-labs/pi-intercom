@@ -9,6 +9,7 @@ All notable changes to the `pi-intercom` extension will be documented in this fi
 - Keep Intercom's supervisor fallback when the legacy native-channel metadata is incomplete or its child index is malformed. Keep local relays inactive while Intercom is disabled or stopped, and restore delivery and acknowledgements on restart.
 - Cap open asks at 16 per sender and 512 globally, reject duplicate pending ask IDs, and allow one reply-and-ask handoff per slot at the global cap only when the target supports receipts. Only the successor's own receipt proof makes it eligible for another handoff, even if its predecessor was cancelled or expired. During handoffs the broker can temporarily hold up to twice the live global cap (1,024 records). Pending-ask files left on disk after a restart are bounded by TTL, not by the ask cap.
 - Save an ask's reply route before delivering the question. If saving fails, refuse the ask without sending it or disconnecting either peer.
+- When a receiver confirms it dropped an ask before taking delivery, report cancellation or supersession immediately instead of an unknown, retryable timeout.
 - Enforce the frame size limit on output; refuse oversized broker-wrapped messages without disconnecting peers or leaving an open ask. Contain oversized presence and list responses, and omit oversized receipt diagnostics without changing delivery outcomes.
 - Disambiguate Windows named pipes across agent directories and reject ask timeouts above Node's maximum timer delay.
 
