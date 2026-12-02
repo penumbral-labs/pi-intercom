@@ -845,22 +845,37 @@ class IntercomBroker {
           }
           const frame = this.prepareDeliveryFrame(socket, fromSession.info, message, brokerReceivedAt);
           if (!frame) break;
-          if (message.supersedes) {
-            const control: MessageControl = {
-              action: "supersede",
-              messageId: message.supersedes,
-              supersededBy: message.id,
-              timestamp: Date.now(),
-            };
-            writeMessage(target.socket, {
-              type: "message_control",
-              from: fromSession.info,
-              control,
-            });
-            this.updateDeliveryRecord(currentKey, message.supersedes, "failed", `Superseded by ${message.id}`, "E_DELIVERY_SUPERSEDED");
+          const newAsk = message.expectsReply && !retryingAsk;
+          if (newAsk) {
+            try {
+              this.addAskEdge(message, fromSession, target, brokerReceivedAt, reservedFor);
+            } catch (error) {
+              console.error("Failed to persist pending ask:", error);
+              this.writeDeliveryFailure(socket, message.id, "Could not save the pending ask", "E_ASK_PERSISTENCE");
+              break;
+            }
           }
-          if (!this.writeDeliveryFrame(socket, target.socket, message.id, frame)) break;
-          if (message.expectsReply && !retryingAsk) this.addAskEdge(message, fromSession, target, brokerReceivedAt, reservedFor);
+          let written = false;
+          try {
+            if (message.supersedes) {
+              const control: MessageControl = {
+                action: "supersede",
+                messageId: message.supersedes,
+                supersededBy: message.id,
+                timestamp: Date.now(),
+              };
+              writeMessage(target.socket, {
+                type: "message_control",
+                from: fromSession.info,
+                control,
+              });
+              this.updateDeliveryRecord(currentKey, message.supersedes, "failed", `Superseded by ${message.id}`, "E_DELIVERY_SUPERSEDED");
+            }
+            written = this.writeDeliveryFrame(socket, target.socket, message.id, frame);
+          } finally {
+            if (newAsk && !written) this.deleteAskEdge(message.id);
+          }
+          if (!written) break;
           this.messageReceiptRoutes.set(message.id, { from: currentKey, to: target.key, ...(message.expectsReply ? { expectsReply: true } : {}), createdAt: brokerReceivedAt });
           this.completeSocketDelivery(socket, currentKey, fromSession.scopeId, target, message, fingerprint, reservedFor !== undefined ? replyEdge : undefined);
           break;

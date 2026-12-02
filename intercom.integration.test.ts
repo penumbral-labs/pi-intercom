@@ -1762,6 +1762,32 @@ test("broker refuses oversized wrapped sends before tracking an ask", { concurre
   }
 });
 
+test("broker refuses an ask it cannot persist without delivering it or disconnecting either peer", { concurrency: false }, async () => {
+  const { planner, orchestrator, cleanup } = await setupClients();
+  const blocked = "unpersistable-ask";
+  const received: Message[] = [];
+  orchestrator.on("message", (_from, message) => received.push(message));
+  try {
+    mkdirSync(pendingAskRecordPath(blocked)); // A directory at the record path makes its write fail.
+    const outcome = await planner.send(orchestrator.sessionId!, { messageId: blocked, text: "Must not reach the recipient", expectsReply: true })
+      .then((result) => ({ delivered: result.delivered, code: result.code }), () => null);
+    await orchestrator.listSessions();
+    assert.deepEqual({ outcome, received: received.map(({ id }) => id), connected: [planner.isConnected(), orchestrator.isConnected()] }, {
+      outcome: { delivered: false, code: "E_ASK_PERSISTENCE" }, received: [], connected: [true, true],
+    });
+
+    rmSync(pendingAskRecordPath(blocked), { recursive: true });
+    assert.equal((await planner.send(orchestrator.sessionId!, { messageId: "persistable-ask", text: "Can you answer?", expectsReply: true })).delivered, true);
+    await waitForReplyMessage(received, "persistable-ask");
+    const reply = waitForReply(planner, "persistable-ask");
+    assert.equal((await orchestrator.send(planner.sessionId!, { text: "Yes", replyTo: "persistable-ask" })).delivered, true);
+    await reply;
+  } finally {
+    rmSync(pendingAskRecordPath(blocked), { recursive: true, force: true });
+    await cleanup();
+  }
+});
+
 test("broker contains an oversized presence broadcast without poisoning list or disconnecting peers", { concurrency: false }, async () => {
   const { planner, orchestrator, cleanup } = await setupClients();
   const raw = await connectRawRegistered("large-presence", "large-presence");
