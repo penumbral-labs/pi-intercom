@@ -4861,6 +4861,132 @@ test("broker reserves one reply-and-ask handoff per slot until receipt proof at 
   }
 });
 
+async function setupFullAskHandoff(prefix: string, acknowledgesReceipts = true) {
+  const { orchestrator: fillerTarget, cleanup } = await setupClients();
+  const asker = new IntercomClient();
+  const responder = new IntercomClient();
+  const askerMessages: Message[] = [];
+  const responderMessages: Message[] = [];
+  asker.on("message", (_from, message) => askerMessages.push(message));
+  responder.on("message", (_from, message) => responderMessages.push(message));
+  const close = async () => {
+    await Promise.all([asker.disconnect(), responder.disconnect()]);
+    await cleanup();
+  };
+  const connect = (client: IntercomClient, name: string, receipts = false) => client.connect({
+    name, cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now(), acknowledgesReceipts: receipts,
+  });
+  const predecessor = `${prefix}-original`;
+  const count = () => readdirSync(path.dirname(pendingAskRecordPath(predecessor))).filter((file) => file.startsWith(`${prefix}-`)).length;
+  const prove = (client: IntercomClient, messageId: string) => client.sendMessageReceipt({ messageId, status: "receiver_received", timestamp: Date.now() });
+  const ask = async (messageId: string) => {
+    const sent = asker.send(responder.sessionId!, { messageId, text: "Original question", expectsReply: true });
+    await waitForReplyMessage(responderMessages, messageId);
+    prove(responder, messageId);
+    assert.equal((await sent).delivered, true);
+  };
+  const handoff = (messageId: string, replyTo = predecessor) => responder.send(asker.sessionId!, { messageId, text: "Answer and new question", replyTo, expectsReply: true });
+  const chain = (messageId: string, replyTo: string) => asker.send(responder.sessionId!, { messageId, text: "Chain the successor", replyTo, expectsReply: true });
+  try {
+    await connect(asker, `${prefix}-asker`, acknowledgesReceipts);
+    await connect(responder, `${prefix}-responder`, true);
+    for (let i = 0; i < 32; i++) {
+      const filler = new IntercomClient();
+      try {
+        await connect(filler, `${prefix}-filler-${i}`);
+        for (let j = 0; j < (i === 31 ? 15 : 16); j++) {
+          const sent = await filler.send(fillerTarget.sessionId!, { messageId: `${prefix}-filler-${i}-${j}`, text: "Filler question", expectsReply: true });
+          assert.equal(sent.delivered, true);
+        }
+      } finally {
+        await filler.disconnect();
+      }
+    }
+    await ask(predecessor);
+    assert.equal(count(), 512);
+    assert.equal((await asker.send(fillerTarget.sessionId!, { text: "No free slot", expectsReply: true })).code, "E_ASK_CAPACITY");
+    return { asker, responder, askerMessages, responderMessages, predecessor, count, prove, handoff, chain, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+async function attemptUnprovenChain(responder: IntercomClient, send: () => Promise<SendResult>): Promise<string | undefined> {
+  const controller = new AbortController();
+  try {
+    return await Promise.race([
+      send().then((outcome) => outcome.code),
+      once(responder, "message", { signal: controller.signal }).then(() => "delivered before proof"),
+    ]);
+  } finally {
+    controller.abort();
+  }
+}
+
+test("broker keeps a successor unchainable after cancelling its predecessor until the successor proves receipt", { concurrency: false }, async () => {
+  const { asker, responder, askerMessages, responderMessages, predecessor, count, prove, handoff, chain, close } = await setupFullAskHandoff("cancelled-predecessor");
+  try {
+    const successor = "cancelled-predecessor-successor";
+    const first = handoff(successor);
+    void first.catch(() => undefined);
+    await waitForReplyMessage(askerMessages, successor);
+    assert.equal(count(), 513);
+    assert.equal((await asker.cancelMessage(predecessor)).delivered, true);
+    assert.equal(count(), 512);
+
+    const earlyChain = "cancelled-predecessor-early-chain";
+    const refusal = await attemptUnprovenChain(responder, () => chain(earlyChain, successor));
+    assert.ok(count() <= 2 * 512);
+    assert.equal(refusal, "E_ASK_CAPACITY");
+
+    prove(asker, successor);
+    assert.equal((await first).delivered, true);
+    const provenChain = "cancelled-predecessor-proven-chain";
+    const chained = chain(provenChain, successor);
+    await waitForReplyMessage(responderMessages, provenChain);
+    assert.ok(count() <= 2 * 512);
+    prove(responder, provenChain);
+    assert.equal((await chained).delivered, true);
+    assert.equal(count(), 512);
+  } finally {
+    await close();
+  }
+});
+
+test("broker ignores a cancelled successor's late proof when a replacement reserves the same predecessor", { concurrency: false }, async () => {
+  const { asker, responder, askerMessages, predecessor, count, prove, handoff, chain, close } = await setupFullAskHandoff("late-successor");
+  try {
+    const firstId = "late-successor-first";
+    const first = handoff(firstId);
+    void first.catch(() => undefined);
+    await waitForReplyMessage(askerMessages, firstId);
+    responder.cancelAsk(firstId);
+    await responder.listSessions();
+    assert.equal(count(), 512);
+
+    const replacementId = "late-successor-replacement";
+    const replacement = handoff(replacementId);
+    void replacement.catch(() => undefined);
+    await waitForReplyMessage(askerMessages, replacementId);
+    assert.equal(count(), 513);
+
+    prove(asker, firstId);
+    await first;
+    assert.equal(existsSync(pendingAskRecordPath(predecessor)), true);
+    assert.equal(await attemptUnprovenChain(responder, () => chain("late-successor-early-chain", replacementId)), "E_ASK_CAPACITY");
+    assert.equal(count(), 513);
+
+    prove(asker, replacementId);
+    assert.equal((await replacement).delivered, true);
+    assert.equal(existsSync(pendingAskRecordPath(predecessor)), false);
+    assert.equal(existsSync(pendingAskRecordPath(replacementId)), true);
+    assert.equal(count(), 512);
+  } finally {
+    await close();
+  }
+});
+
 test("broker restart retains prior ask files without counting them against live capacity", { concurrency: false }, async () => {
   const before = await setupClients();
   const priorAskerId = before.planner.sessionId!;

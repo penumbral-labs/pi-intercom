@@ -1262,8 +1262,19 @@ class IntercomBroker {
       this.updateDeliveryRecord(pending.fromKey, pending.messageId, "socket_delivered");
     }
     // Release the answered ask only now, so a retry of an unconfirmed reply still matches it.
-    if (!pending.reservedAsk || this.askEdges.get(pending.replyTo!) === pending.reservedAsk.predecessor) {
+    const reservation = pending.reservedAsk;
+    if (!reservation) {
       this.releaseReplyEdge(pending.replyTo, pending.scopeId);
+    } else if (this.askEdges.get(pending.messageId) === reservation.edge && reservation.edge.reservedFor !== undefined) {
+      const predecessorId = reservation.edge.reservedFor;
+      if (this.askEdges.get(predecessorId) !== reservation.predecessor) {
+        // The predecessor was removed independently. Its slot is no longer shared,
+        // but only this successor's proof makes the successor chainable.
+        delete reservation.edge.reservedFor;
+      } else if (this.reservedAskSuccessors.get(predecessorId) === pending.messageId) {
+        this.deleteAskEdge(predecessorId);
+        delete reservation.edge.reservedFor;
+      }
     }
     if (pending.senderSocket.writable) this.writeDeliverySuccess(pending.senderSocket, pending.messageId, "socket_delivered", pending.demoted);
   }
@@ -1454,13 +1465,11 @@ class IntercomBroker {
     const edge = this.askEdges.get(messageId);
     if (!edge) return;
     this.askEdges.delete(messageId);
-    if (edge.reservedFor !== undefined) this.reservedAskSuccessors.delete(edge.reservedFor);
-    const successorId = this.reservedAskSuccessors.get(messageId);
-    if (successorId !== undefined) {
-      this.reservedAskSuccessors.delete(messageId);
-      const successor = this.askEdges.get(successorId);
-      if (successor) delete successor.reservedFor;
+    if (edge.reservedFor !== undefined && this.reservedAskSuccessors.get(edge.reservedFor) === messageId) {
+      this.reservedAskSuccessors.delete(edge.reservedFor);
     }
+    // Stop counting the pair as sharing a slot, without promoting the successor.
+    this.reservedAskSuccessors.delete(messageId);
     this.countAskEdge(this.askEdgesByAsker, edge.from, -1);
     this.countAskEdge(this.askEdgesByPair, this.askPairKey(edge.from, edge.to), -1);
     this.removePendingAskRecord(messageId, edge.scopeId);
