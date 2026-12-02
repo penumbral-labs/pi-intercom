@@ -61,6 +61,41 @@ All notable changes to the `pi-intercom` extension will be documented in this fi
 - A missing field in `send` or `ask` now names the field that is missing and lists the ones that arrived. Thanks to [@drye](https://github.com/drye) for #215.
 - Session events that arrive after a session is replaced no longer throw a "ctx is stale" error. Thanks to [@Alfabete-spec](https://github.com/Alfabete-spec) for #214 and [@lemonkiller](https://github.com/lemonkiller) for reporting #209.
 
+#### Routing and delivery
+
+- Resolve SSH relay recipients against the receiving intercom roster rather than Herdr transcript IDs, and refuse ambiguous names. (PR5-CR-26)
+- Deliver SSH relay v1 messages without waking the recipient; v1 cannot carry a reply ID that matches an active ask. (PR5-ARCH-2)
+- Session addresses shown by `intercom list` no longer point at a different session whose name matches an ID prefix.
+- Legacy supervisor tools keep configured session IDs authoritative and refuse to send when the broker cannot route by exact ID.
+- Queued exact-ID mail goes only to that ID, not to a namesake in the same directory. Ordinary mailbox continuity is unchanged. (PR5-CR-14)
+- Queued mail for a runtime fallback alias stays with the original session ID instead of transferring to a namesake. (PR5-CR-1)
+- Mailbox delivery to a receipt-capable receiver stays queued until receipt proof; an unconfirmed delivery can be retried when the receiver reconnects. (PR5-ARCH-3)
+- Retrying a queued message ID after replay history expires or fills no longer adds a second mailbox copy. (PR5-CR-3)
+- The broker rejects conflicting live message IDs with `E_MESSAGE_ID_REUSE` before writing or queuing a second delivery. (PR5-CR-7)
+- Reordering keys in attachments or provenance no longer prevents a same-ID replay; attachment order and authored values still matter. (PR5-CR-27)
+
+#### Asks, replies, and pool changes
+
+- A blocking ask keeps its reply slot during name-prefix fallback, so overlapping asks cannot send questions and lose both replies.
+- Replying with a conflicting exact sender ID can no longer redirect a reply selected by a `replyTo` prefix.
+- Scoped pending asks use separate files so they cannot overwrite default-scope pending asks. (PR5-CR-8)
+- Switching intercom pools expires queued inbound work on its original connection instead of injecting it in the new pool.
+- Extensions switching pools start without stale state or owner snapshots from the old pool.
+- A delayed outbox confirmation no longer consumes a new runtime’s request that reuses the same ID.
+
+#### Files and directories
+
+- Reject non-regular file attachments, including FIFOs, without blocking, and flag pinned files that become non-regular. (PR5-CR-2)
+- Refresh cwd lookups so retargeted symlinks and newly available directories are matched correctly. (PR5-CR-9)
+- Follow symlinks before resolving `..` in cwd-filtered lists and cwd-targeted sends and asks. (PR5-CR-28)
+
+#### Broker startup and registration
+
+- On Windows, custom `.cmd` and `.bat` broker commands now fail before spawning with `E_BROKER_EXECUTABLE_REQUIRED`; use an executable instead.
+- Broker startup refuses to replace an occupied endpoint, including one that responds with an incompatible protocol, and leaves its socket and PID file in place.
+- Registering more than 32 intercom extensions returns `E_EXTENSION_LIMIT` without disconnecting the session.
+- The broker rejects nonfinite registration and presence numbers without corrupting peer rosters; `null` still clears presence counters. (PR5-CR-5)
+
 ## [0.18.1] - 2026-10-22
 
 ### Changed
