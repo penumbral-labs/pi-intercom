@@ -1181,6 +1181,34 @@ test("broker reports socket delivery only after a receipt-promising receiver con
   }
 });
 
+test("IntercomClient settles an in-flight send and cancellation of the same message independently", { concurrency: false }, async () => {
+  const { createMessageReader } = await import("./broker/framing.ts");
+  const { planner, cleanup } = await setupClients();
+  const receiver = await connectRawRegistered("send-cancel-receiver", "send-cancel-receiver", { acknowledgesReceipts: true });
+  const messageId = "in-flight-send-and-cancel";
+  let received = false;
+  receiver.socket.on("data", createMessageReader((frame) => {
+    const message = frame as BrokerMessage;
+    if (message.type === "message" && message.message.id === messageId) received = true;
+  }, (error) => { throw error; }));
+  try {
+    let sendResult: SendResult | undefined;
+    const send = planner.send("send-cancel-receiver", { messageId, text: "Confirm receipt after cancellation" });
+    void send.then((result) => { sendResult = result; }, () => undefined);
+    await waitForCondition(() => received, "receiver to get the message without acknowledging it");
+    const cancelResult = await planner.cancelMessage(messageId);
+    assert.equal(cancelResult.delivered, true);
+
+    // The receiver had already taken the message and still sends receipt proof.
+    receiver.writeMessage(receiver.socket, { type: "message_receipt", receipt: { messageId, status: "receiver_received", timestamp: Date.now() } });
+    await waitForCondition(() => sendResult !== undefined, "original IntercomClient.send result");
+    assert.equal((await send).delivered, true);
+  } finally {
+    receiver.socket.destroy();
+    await cleanup();
+  }
+});
+
 test("broker keeps a silent local socket registered until it closes", { concurrency: false }, async () => {
   const { planner, cleanup } = await withEnv("PI_INTERCOM_LIVENESS_SWEEP_MS", "50", setupClients);
   const silent = await connectRawRegistered("silent-heartbeat", "silent-heartbeat", { livenessIntervalMs: 100 });

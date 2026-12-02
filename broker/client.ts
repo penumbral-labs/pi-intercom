@@ -80,11 +80,14 @@ function parseSessionHolder(value: unknown): SessionHolder {
   return { pid, cwd, ...(typeof name === "string" ? { name } : {}) };
 }
 
+type PendingDeliveryResult = { resolve: (r: SendResult) => void; reject: (e: Error) => void };
+
 export class IntercomClient extends EventEmitter {
   private socket: net.Socket | null = null;
   private _sessionId: string | null = null;
   private _features = new Set<string>();
-  private pendingSends = new Map<string, { resolve: (r: SendResult) => void; reject: (e: Error) => void }>();
+  private pendingSends = new Map<string, PendingDeliveryResult>();
+  private pendingCancels = new Map<string, PendingDeliveryResult>();
   private pendingLists = new Map<string, { resolve: (sessions: SessionInfo[]) => void; reject: (e: Error) => void }>();
   private nextSenderSequence = 1;
   private disconnecting = false;
@@ -97,10 +100,26 @@ export class IntercomClient extends EventEmitter {
       pending.reject(error);
     }
     this.pendingSends.clear();
+    for (const pending of this.pendingCancels.values()) {
+      pending.reject(error);
+    }
+    this.pendingCancels.clear();
     for (const pending of this.pendingLists.values()) {
       pending.reject(error);
     }
     this.pendingLists.clear();
+  }
+
+  private takePendingDeliveryResult(messageId: string, delivery: DeliveryDetails["delivery"]): PendingDeliveryResult | undefined {
+    // v0.19 brokers attach delivery state to send results, but not to cancel acknowledgements or refusals.
+    const pendingCancel = delivery === undefined ? this.pendingCancels.get(messageId) : undefined;
+    if (pendingCancel) {
+      this.pendingCancels.delete(messageId);
+      return pendingCancel;
+    }
+    const pendingSend = this.pendingSends.get(messageId);
+    this.pendingSends.delete(messageId);
+    return pendingSend;
   }
 
   get sessionId(): string | null {
@@ -399,13 +418,12 @@ export class IntercomClient extends EventEmitter {
           throw new Error("Invalid delivered message");
         }
 
-        const pending = this.pendingSends.get(messageId);
+        const pending = this.takePendingDeliveryResult(messageId, delivery);
         if (!pending) {
-          // Late send responses are harmless once the caller has already timed out.
+          // Late responses are harmless once the caller has already timed out.
           return;
         }
 
-        this.pendingSends.delete(messageId);
         pending.resolve({ id: messageId, delivered: true, delivery: delivery === "queued" ? "queued" : "socket_delivered", retryable: retryable === true, outcomeKnown: outcomeKnown !== false, ...(typeof brokerMessage.code === "string" ? { code: brokerMessage.code } : {}), ...(brokerMessage.demoted === "late_reply" ? { demoted: "late_reply" as const } : {}) });
         break;
       }
@@ -416,13 +434,12 @@ export class IntercomClient extends EventEmitter {
           throw new Error("Invalid delivery_failed message");
         }
 
-        const pending = this.pendingSends.get(messageId);
+        const pending = this.takePendingDeliveryResult(messageId, delivery);
         if (!pending) {
-          // Late send responses are harmless once the caller has already timed out.
+          // Late responses are harmless once the caller has already timed out.
           return;
         }
 
-        this.pendingSends.delete(messageId);
         pending.resolve({ id: messageId, delivered: false, reason, delivery: delivery === "unknown" ? "unknown" : "failed", retryable: retryable === true, outcomeKnown: outcomeKnown !== false, ...(typeof brokerMessage.code === "string" ? { code: brokerMessage.code } : {}) });
         break;
       }
@@ -736,18 +753,18 @@ export class IntercomClient extends EventEmitter {
         reject(error);
       };
       const timeout = setTimeout(() => {
-        if (this.pendingSends.has(messageId)) {
-          this.pendingSends.delete(messageId);
+        if (this.pendingCancels.has(messageId)) {
+          this.pendingCancels.delete(messageId);
           wrappedReject(new Error("Cancel timeout"));
         }
       }, 10000);
-      this.pendingSends.set(messageId, { resolve: wrappedResolve, reject: wrappedReject });
+      this.pendingCancels.set(messageId, { resolve: wrappedResolve, reject: wrappedReject });
 
       try {
         writeMessage(socket, { type: "cancel_message", messageId });
       } catch (error) {
         clearTimeout(timeout);
-        this.pendingSends.delete(messageId);
+        this.pendingCancels.delete(messageId);
         reject(toError(error));
       }
     });
