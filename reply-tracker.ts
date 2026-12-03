@@ -9,14 +9,6 @@ export interface IntercomContext {
   receivedAt: number;
 }
 
-function matchesPendingSender(context: IntercomContext, to: string): boolean {
-  if (context.from.id === to || context.from.id.startsWith(to)) {
-    return true;
-  }
-
-  return context.from.name?.toLowerCase() === to.toLowerCase();
-}
-
 function resolvePendingSender(pending: IntercomContext[], to: string): IntercomContext {
   const exactIdMatches = pending.filter((context) => context.from.id === to);
   if (exactIdMatches.length === 1) {
@@ -96,9 +88,18 @@ export class ReplyTracker {
         throw new Error(`No pending ask with message ID "${options.replyTo}". ${FIND_ASK_HINT}`);
       }
       const to = options.to;
-      if (to && (!matchesPendingSender(target, to)
-        || (target.from.id !== to && [...this.pendingAsks.values()].some((context) => context.from.id === to)))) {
-        throw new Error(`Pending ask "${options.replyTo}" is not from "${to}"`);
+      if (to) {
+        const pending = Array.from(this.pendingAsks.values());
+        const exactIds = pending.filter((context) => context.from.id === to);
+        const exactNames = pending.filter((context) => context.from.name?.toLowerCase() === to.toLowerCase());
+        const matchesTier = exactIds.length > 0
+          ? target.from.id === to
+          : exactNames.length > 0
+            ? target.from.name?.toLowerCase() === to.toLowerCase()
+            : target.from.id.startsWith(to);
+        if (!matchesTier) {
+          throw new Error(`Pending ask "${options.replyTo}" is not from "${to}"`);
+        }
       }
       return target;
     }
@@ -122,12 +123,12 @@ export class ReplyTracker {
     throw new Error("Multiple pending asks — specify `to`. Run `pending` to list them.");
   }
 
-  findUniquePendingAskFrom(to: string, now = Date.now()): IntercomContext | null {
+  findUniquePendingAskFrom(to: string, now = Date.now(), options: { idOnly?: boolean } = {}): IntercomContext | null {
     const candidates = Array.from(this.pendingAsks.values()).filter((context) => {
       if (now - context.receivedAt > this.askTimeoutMs) {
         return false;
       }
-      return context.from.id === to || context.from.name?.toLowerCase() === to.toLowerCase();
+      return context.from.id === to || (!options.idOnly && context.from.name?.toLowerCase() === to.toLowerCase());
     });
     return candidates.length === 1 ? candidates[0]! : null;
   }

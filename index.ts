@@ -2126,9 +2126,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         }
       }
       const pinnedAttachments = pinFileAttachments(attachments);
-      const target: DeliveryTarget = cwd
+      const resolvedTarget: DeliveryTarget | null = cwd
         ? await resolveCwdDeliveryTarget(connectedClient, { to, cwd, openProjectPaneIfMissing, focus, signal })
-        : (await resolveSessionTarget(connectedClient, to!)) ?? { id: to!, label: to! };
+        : await resolveSessionTarget(connectedClient, to!);
+      const target = resolvedTarget ?? { id: to!, label: to! };
       const sendTo = target.id;
       const targetDisplay = target.label;
       onUpdate?.({ content: [{ type: "text", text: `Recipient: ${targetDisplay}` }], details: { recipientLabel: targetDisplay } });
@@ -2146,7 +2147,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
           details: { error: true, replyTo: activeReplyMismatch.message.id },
         };
       }
-      const inferredAsk = replyTo || request.handover ? null : replyTracker.findUniquePendingAskFrom(sendTo);
+      const inferredAsk = replyTo || request.handover ? null : replyTracker.findUniquePendingAskFrom(sendTo, Date.now(), { idOnly: resolvedTarget !== null });
       const effectiveReplyTo = replyTo ?? inferredAsk?.message.id;
       if (confirmSend && !(cwd && openProjectPaneIfMissing)) {
         const confirmed = await ctx.ui.confirm(
