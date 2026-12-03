@@ -53,6 +53,10 @@ All notable changes to the `pi-intercom` extension will be documented in this fi
 - Cancelling an ask during recipient lookup prevents a late send, and switching pools clears a held-session block so reconnect can recover. (PR5-CR2-T14, PR5-CR2-T16)
 - Explicit replies preserve exact sender-name precedence, and inferred replies to resolved recipients match pending asks by ID only. (PR5-CR2-T21, PR5-CR2-T22)
 
+### Round 13 transport and handover fixes
+
+- Local handovers honor cancellation during recipient lookup, including runtime-alias retries, and an aborted duplicate broker send no longer displaces the original pending delivery. (PR5-CR3-C7, PR5-CR3-C5)
+
 ### Files and directories
 
 - Reject non-regular file attachments, including FIFOs, without blocking, and flag pinned files that become non-regular. (PR5-CR-2) A file replaced by a socket before it can be opened is also refused. (I2H-reviewer-6)
