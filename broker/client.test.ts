@@ -67,6 +67,34 @@ test("malformed extension broker messages are rejected", () => {
   }));
 });
 
+test("an aborted duplicate send leaves the original pending send able to settle (PR5-CR3-C5)", async () => {
+  const client = new IntercomClient();
+  (client as any)._sessionId = "session-1";
+  (client as any).socket = {
+    destroyed: false,
+    writableEnded: false,
+    writable: true,
+    write() { return true; },
+  };
+  const messageId = "shared-pending-message-id";
+  const first = client.send("session-2", { messageId, text: "First send" });
+  const controller = new AbortController();
+  controller.abort();
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await assert.rejects(client.send("session-2", { messageId, text: "Aborted duplicate", signal: controller.signal }), Error);
+    (client as any).handleBrokerMessage({ type: "delivered", messageId, delivery: "socket_delivered" });
+    const result = await Promise.race([
+      first,
+      new Promise<null>((resolve) => { watchdog = setTimeout(() => resolve(null), 250); }),
+    ]);
+    assert.deepEqual(result, { id: messageId, delivered: true, delivery: "socket_delivered", retryable: false, outcomeKnown: true });
+  } finally {
+    clearTimeout(watchdog);
+    (client as any).failPending(new Error("Test cleanup"));
+  }
+});
+
 test("cancelAsk ignores synchronous socket write failures", () => {
   const client = new IntercomClient();
   (client as any)._sessionId = "session-1";

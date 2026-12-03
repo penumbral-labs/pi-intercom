@@ -709,6 +709,10 @@ export class IntercomClient extends EventEmitter {
     };
 
     const sendOnce = (targetId?: string, targetEpoch?: string): Promise<SendResult> => new Promise((resolve, reject) => {
+      if (options.signal?.aborted) {
+        reject(new Error("Cancelled"));
+        return;
+      }
       const wrappedResolve = (result: SendResult) => {
         clearTimeout(timeout);
         resolve(result);
@@ -726,7 +730,6 @@ export class IntercomClient extends EventEmitter {
       this.pendingSends.set(messageId, { resolve: wrappedResolve, reject: wrappedReject });
 
       try {
-        if (options.signal?.aborted) throw new Error("Cancelled");
         writeMessage(socket, { type: "send", to, message, ...(exactId ? { exactId: true } : {}), ...(targetId && targetEpoch ? { targetId, targetEpoch } : {}) });
       } catch (error) {
         clearTimeout(timeout);
