@@ -38,6 +38,7 @@ interface SendOptions {
   retryOf?: string;
   provenance?: MessageProvenance;
   crossMachine?: CrossMachineProvenance;
+  signal?: AbortSignal;
 }
 
 export interface SendResult extends DeliveryDetails {
@@ -725,6 +726,7 @@ export class IntercomClient extends EventEmitter {
       this.pendingSends.set(messageId, { resolve: wrappedResolve, reject: wrappedReject });
 
       try {
+        if (options.signal?.aborted) throw new Error("Cancelled");
         writeMessage(socket, { type: "send", to, message, ...(exactId ? { exactId: true } : {}), ...(targetId && targetEpoch ? { targetId, targetEpoch } : {}) });
       } catch (error) {
         clearTimeout(timeout);

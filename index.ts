@@ -1940,7 +1940,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         const waiter = waitForReply(ask, attemptTo, askId, wait.signal, () => activeClient.cancelAsk(askId), wait.deliveryState);
         reply = waiter.promise;
         void reply.catch(() => undefined);
-        const result = await activeClient.send(attemptTo, { ...payload, messageId: askId, expectsReply: true });
+        const result = await activeClient.send(attemptTo, { ...payload, messageId: askId, expectsReply: true, signal: wait.signal });
         if (!result.delivered) waiter.reject(new Error(undeliveredText(attemptTo, result)));
         return result;
       });
@@ -3482,6 +3482,7 @@ Usage:
       return;
     }
 
+    sessionHeldBlocked = false;
     setIntercomScopeId(nextPool);
     const previousClient = client;
     client = null;
