@@ -300,7 +300,7 @@ function createExtensionHarness(sessionName: string | (() => string) = "child-wo
   };
 }
 
-async function connectRawRegistered(sessionId: string, name: string, sessionOverrides: Record<string, unknown> = {}) {
+async function connectRawRegistered(sessionId: string, name: string, sessionOverrides: Record<string, unknown> = {}, options: { bufferFrames?: boolean } = {}) {
   const net = await import("node:net");
   const { getBrokerSocketPath } = await import("./broker/paths.ts");
   const frame = encodeFrame({
@@ -317,12 +317,13 @@ async function connectRawRegistered(sessionId: string, name: string, sessionOver
     },
   });
   const socket = net.connect(getBrokerSocketPath());
+  const bufferedWait = options.bufferFrames ? createBufferedRawFrameWaiter(socket) : undefined;
   try {
     // Node queues the write until connect, so the bounded wait covers connect and registration.
     socket.write(frame);
-    const response = await waitForRawFrame(socket, ["registered", "error"]);
+    const response = await (bufferedWait ?? ((types: string[]) => waitForRawFrame(socket, types)))(["registered", "error"]);
     if (response.type !== "registered") throw new Error("Broker refused raw registration", { cause: response });
-    return { socket, writeMessage };
+    return { socket, writeMessage, waitForFrame: bufferedWait };
   } catch (error) {
     socket.destroy();
     throw error;
@@ -939,6 +940,7 @@ test("a resolved recipient cannot capture another sender's namesake ask (PR6-T22
     assert.match(delivery.content[0]?.text ?? "", /reply sent|delivered/i);
     await waitForCondition(() => targetSettled || namesakeReplies.length > 0, "reply routing to settle");
     assert.equal(targetSettled, true);
+    assert.match((await asking!).content[0]?.text ?? "", /Ordinary delivery/);
     assert.deepEqual(namesakeReplies, []);
   } finally {
     controller.abort();
@@ -1227,6 +1229,29 @@ test("client re-resolves a rebound exact target once with the same message id", 
     await cleanup();
   }
 });
+
+function createBufferedRawFrameWaiter(socket: Socket) {
+  const frames: Record<string, unknown>[] = [];
+  let failure: Error | undefined;
+  const fail = (error: Error) => { failure ??= error; };
+  socket.on("data", createMessageReader((received) => {
+    if (typeof received === "object" && received !== null && "type" in received && typeof received.type === "string") {
+      frames.push(received as Record<string, unknown>);
+    }
+  }, fail));
+  socket.once("error", fail);
+  socket.once("close", () => fail(new Error("Raw socket closed")));
+  return async (types: string[], timeoutMs = 2000): Promise<Record<string, unknown>> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const index = frames.findIndex((frame) => typeof frame.type === "string" && types.includes(frame.type));
+      if (index >= 0) return frames.splice(index, 1)[0]!;
+      if (failure) throw failure;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`Timed out waiting for raw ${types.join(" or ")} frame`);
+  };
+}
 
 function waitForRawFrame(socket: Socket, types: string[], timeoutMs = 2000): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
@@ -2111,21 +2136,16 @@ for (const operation of ["supersede", "cancel"] as const) {
     `);
     const { planner, cleanup } = await setupClients(preload);
     const targetId = `${messageId}-target`;
-    let target = await connectRawFixture(t, cleanup, targetId, targetId, { acknowledgesReceipts: true });
-    const received: string[] = [];
-    const attachReader = () => target.socket.on("data", createMessageReader((value) => {
-      const frame = value as BrokerMessage;
-      if (frame.type === "message") received.push(frame.message.id);
-    }, (error) => { throw error; }));
-    attachReader();
     const registration = { acknowledgesReceipts: true };
+    const readerOptions = { bufferFrames: true };
+    let target = await connectRawFixture(t, cleanup, targetId, targetId, registration, readerOptions);
     try {
       target.socket.destroy();
       await waitForNoSessionId(planner, targetId);
       assert.equal((await planner.send(targetId, { messageId, text: "Keep the original" })).delivery, "queued");
-      target = await connectRawFixture(t, cleanup, targetId, targetId, registration);
-      attachReader();
-      await waitForCondition(() => received.length === 1, "unproven mailbox delivery");
+      target = await connectRawFixture(t, cleanup, targetId, targetId, registration, readerOptions);
+      const delivered = await target.waitForFrame!(["message"]);
+      assert.equal((delivered.message as Message).id, messageId);
 
       if (operation === "supersede") {
         const replacement = await planner.send(targetId, { messageId: `${messageId}-replacement`, text: "Replacement", supersedes: messageId });
@@ -2137,9 +2157,9 @@ for (const operation of ["supersede", "cancel"] as const) {
 
       target.socket.destroy();
       await waitForNoSessionId(planner, targetId);
-      target = await connectRawFixture(t, cleanup, targetId, targetId, registration);
-      attachReader();
-      await waitForCondition(() => received.filter((id) => id === messageId).length === 2, "original redelivery after reconnect");
+      target = await connectRawFixture(t, cleanup, targetId, targetId, registration, readerOptions);
+      const redelivered = await target.waitForFrame!(["message"]);
+      assert.equal((redelivered.message as Message).id, messageId);
     } finally {
       target.socket.destroy();
       await cleanup();
@@ -3264,7 +3284,7 @@ test("broker keeps the requester connected when an exact-limit list request cann
     await waitForCondition(() => responses.length > 0 || raw.socket.destroyed, "raw list response");
     return responses.shift() ?? null;
   }
-  const plannerUpdate = once(orchestrator, "presence_update");
+  const plannerUpdate = once(orchestrator, "presence_update", { signal: AbortSignal.timeout(1000) });
   planner.updatePresence({ status });
   await plannerUpdate;
   const overflow = await list("overflow");
@@ -6793,12 +6813,20 @@ test("abort during client target lookup prevents the ask from being published (P
   const roster = Promise.withResolvers<void>();
   const controller = new AbortController();
   const questions: Message[] = [];
+  const received: Message[] = [];
+  let sender: IntercomClient | undefined;
   let blockNextList = false;
   let rosterEntered = false;
-  const collectQuestion = (_from: SessionInfo, message: Message) => { questions.push(message); };
+  const collectQuestion = (_from: SessionInfo, message: Message) => {
+    received.push(message);
+    if (message.expectsReply) questions.push(message);
+  };
   orchestrator.on("message", collectQuestion);
   IntercomClient.prototype.send = async function (to, options) {
-    if (this.sessionId === senderId) blockNextList = true;
+    if (this.sessionId === senderId && !sender) {
+      sender = this;
+      blockNextList = true;
+    }
     return originalSend.call(this, to, options);
   };
   IntercomClient.prototype.listSessions = async function (options) {
@@ -6825,6 +6853,9 @@ test("abort during client target lookup prevents the ask from being published (P
     if (question) await orchestrator.send(senderId, { text: "Late answer", replyTo: question.id });
     const firstOutcome = await asking;
     assert.match(firstOutcome.content[0]?.text ?? "", /Cancelled/);
+    assert.ok(sender);
+    assert.equal((await sender.send(orchestrator.sessionId!, { text: "Aborted ask barrier" })).delivered, true);
+    await waitForCondition(() => received.some((message) => message.content.text === "Aborted ask barrier"), "aborted ask barrier delivery");
     assert.deepEqual(questions, []);
   } finally {
     controller.abort();
