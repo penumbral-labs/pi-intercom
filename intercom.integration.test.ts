@@ -4012,6 +4012,7 @@ test("switching A to B to A acknowledges redelivery without injecting again (I2H
       await waitForNoSessionId(orchestrator, senderId);
       await switchPool("redelivery-b", worker.ctx);
       assert.equal((await otherPool.send(workerId, { messageId, text: "Same ID accepted in B" })).delivery, "socket_delivered");
+      await waitForCondition(() => sharedIdReceiptsB.length > 0, "shared ID receipt in B");
       assert.equal(sharedIdReceiptsB[0], "receiver_received", "B must accept the shared ID, not acknowledge it as a duplicate");
       await waitForCondition(() => sharedIdReceiptsB.includes("injected"), "shared ID injected in B");
       const sharedIdInjections = worker.sentMessages
