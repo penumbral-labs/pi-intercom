@@ -46,6 +46,13 @@ All notable changes to the `pi-intercom` extension will be documented in this fi
 - Extensions switching pools start without stale state or owner snapshots from the old pool.
 - A delayed outbox confirmation no longer consumes a new runtime’s request that reuses the same ID.
 
+### Round 12 delivery and reply fixes
+
+- Failed cancel or supersede control writes now report failure without clearing the original delivery's mailbox and receipt tracking. (PR5-CR2-B1, PR5-CR2-T3/B2)
+- Exact-ID sends still reach their recipient when the roster is too large to list; other roster failures and ordinary sends are unchanged. (PR5-CR2-T7)
+- Cancelling an ask during recipient lookup prevents a late send, and switching pools clears a held-session block so reconnect can recover. (PR5-CR2-T14, PR5-CR2-T16)
+- Explicit replies preserve exact sender-name precedence, and inferred replies to resolved recipients match pending asks by ID only. (PR5-CR2-T21, PR5-CR2-T22)
+
 ### Files and directories
 
 - Reject non-regular file attachments, including FIFOs, without blocking, and flag pinned files that become non-regular. (PR5-CR-2) A file replaced by a socket before it can be opened is also refused. (I2H-reviewer-6)
