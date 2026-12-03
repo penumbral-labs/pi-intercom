@@ -900,6 +900,7 @@ class IntercomBroker {
           }
           let written = false;
           try {
+            let controlWritten = true;
             if (message.supersedes) {
               const control: MessageControl = {
                 action: "supersede",
@@ -907,20 +908,25 @@ class IntercomBroker {
                 supersededBy: message.id,
                 timestamp: Date.now(),
               };
-              writeMessage(target.socket, {
+              controlWritten = writeFrame(target.socket, encodeFrame({
                 type: "message_control",
                 from: fromSession.info,
                 control,
-              });
-              this.releaseInFlightMailboxEntry(this.messageReceiptRoutes.get(message.supersedes));
-              delete this.messageReceiptRoutes.get(message.supersedes)?.retryAfterRecordEviction;
-              this.updateDeliveryRecord(currentKey, message.supersedes, "failed", `Superseded by ${message.id}`, "E_DELIVERY_SUPERSEDED");
+              }));
+              if (!controlWritten) {
+                this.writeDeliveryFailure(socket, message.id, "Could not write the supersede control", "E_TARGET_WRITE");
+              }
             }
-            written = this.writeDeliveryFrame(socket, target.socket, message.id, frame);
+            if (controlWritten) written = this.writeDeliveryFrame(socket, target.socket, message.id, frame);
           } finally {
             if (newAsk && !written) this.deleteAskEdge(message.id);
           }
           if (!written) break;
+          if (message.supersedes) {
+            this.releaseInFlightMailboxEntry(this.messageReceiptRoutes.get(message.supersedes));
+            delete this.messageReceiptRoutes.get(message.supersedes)?.retryAfterRecordEviction;
+            this.updateDeliveryRecord(currentKey, message.supersedes, "failed", `Superseded by ${message.id}`, "E_DELIVERY_SUPERSEDED");
+          }
           this.setMessageReceiptRoute(message.id, currentKey, target, fingerprint, brokerReceivedAt, message.expectsReply);
           this.completeSocketDelivery(socket, currentKey, fromSession.scopeId, target, message, fingerprint, replyEdge, reservedFor !== undefined);
           break;
@@ -1074,6 +1080,15 @@ class IntercomBroker {
             timestamp: Date.now(),
           },
         }));
+        if (!controlWritten) {
+          writeMessage(socket, {
+            type: "delivery_failed",
+            messageId: clientMessage.messageId,
+            reason: "Could not write the cancellation control",
+            code: "E_TARGET_WRITE",
+          });
+          break;
+        }
         const edge = this.askEdges.get(clientMessage.messageId);
         if (edge?.from === currentKey) {
           this.deleteAskEdge(clientMessage.messageId);
@@ -1081,7 +1096,7 @@ class IntercomBroker {
         this.releaseInFlightMailboxEntry(route);
         delete route.retryAfterRecordEviction;
         this.updateDeliveryRecord(currentKey, clientMessage.messageId, "failed", "Sender cancelled the delivery", "E_DELIVERY_CANCELLED");
-        if (controlWritten && !receiver.acknowledgesReceipts && !this.pendingReceipts.has(this.deliveryRecordKey(currentKey, clientMessage.messageId))) {
+        if (!receiver.acknowledgesReceipts && !this.pendingReceipts.has(this.deliveryRecordKey(currentKey, clientMessage.messageId))) {
           this.messageReceiptRoutes.delete(clientMessage.messageId);
         }
         writeMessage(socket, { type: "delivered", messageId: clientMessage.messageId });
