@@ -2170,6 +2170,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         replyTo: effectiveReplyTo,
         supersedes,
         retryOf,
+        ...(request.handover ? { signal } : {}),
         // A reply, explicit or inferred, answers a waiting asker, so it always wakes.
         ...(noWake && !effectiveReplyTo ? { noWake: true } : {}),
       }));

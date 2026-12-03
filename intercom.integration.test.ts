@@ -3746,6 +3746,76 @@ test("intercom handover summarizes the session and delivers it to the target", {
   }
 });
 
+test("abort during client target lookup prevents the handover from being published (PR5-CR3-C7)", { concurrency: false }, async () => {
+  const { orchestrator, cleanup } = await setupClients();
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const senderId = "abort-handover-target-lookup-worker";
+  const harness = createExtensionHarness(senderId, { sessionId: senderId });
+  const ctx = {
+    ...harness.ctx,
+    sessionManager: {
+      ...harness.ctx.sessionManager,
+      getSessionFile: () => "/sessions/abort-handover.jsonl",
+      getBranch: () => [{ type: "message", id: "a", parentId: null, timestamp: "2026-09-30T00:00:00.000Z", message: { role: "user", content: "Continue the adapter fix", timestamp: 0 } }],
+    },
+    modelRegistry: {
+      streamSimple: () => ({ result: async () => ({ stopReason: "stop", content: [{ type: "text", text: "Continue the cancelled handover" }] }) }),
+    },
+  };
+  const originalList = IntercomClient.prototype.listSessions;
+  const originalSend = IntercomClient.prototype.send;
+  const roster = Promise.withResolvers<void>();
+  const controller = new AbortController();
+  const received: Message[] = [];
+  let sender: IntercomClient | undefined;
+  let blockNextList = false;
+  let rosterEntered = false;
+  let outcome: CapturedToolResult | undefined;
+  const collectMessage = (_from: SessionInfo, message: Message) => { received.push(message); };
+  orchestrator.on("message", collectMessage);
+  IntercomClient.prototype.send = async function (to, options) {
+    if (this.sessionId === senderId && !sender) {
+      sender = this;
+      blockNextList = true;
+    }
+    return originalSend.call(this, to, options);
+  };
+  IntercomClient.prototype.listSessions = async function (options) {
+    if (this.sessionId === senderId && blockNextList) {
+      blockNextList = false;
+      rosterEntered = true;
+      await roster.promise;
+    }
+    return originalList.call(this, options);
+  };
+  let handingOver: Promise<CapturedToolResult> | undefined;
+  try {
+    piIntercomExtension(harness.pi as never);
+    await harness.emitLifecycle("session_start");
+    const tool = harness.tools.find((candidate) => candidate.name === "intercom")!;
+    handingOver = tool.execute("abort-handover-target-lookup", { action: "handover", to: orchestrator.sessionId!, message: "Continue elsewhere" }, controller.signal, undefined, ctx)
+      .then((result) => { outcome = result; return result; });
+    await waitForCondition(() => rosterEntered, "handover to enter its roster lookup");
+    controller.abort();
+    roster.resolve();
+    await waitForCondition(() => outcome !== undefined, "aborted handover to settle");
+    assert.ok(sender);
+    assert.equal((await sender.send(orchestrator.sessionId!, { text: "Handover abort barrier" })).delivered, true);
+    await waitForCondition(() => received.some((message) => message.content.text === "Handover abort barrier"), "handover abort barrier delivery");
+    assert.equal(received.some((message) => message.content.text.startsWith("# Handover from")), false);
+    assert.equal((await handingOver).details?.error, true);
+  } finally {
+    controller.abort();
+    roster.resolve();
+    await handingOver?.catch(() => undefined);
+    IntercomClient.prototype.send = originalSend;
+    IntercomClient.prototype.listSessions = originalList;
+    orchestrator.off("message", collectMessage);
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
 test("intercom-id inserts a stable handoff snippet into the editor", { concurrency: false }, async () => {
   const { cleanup } = await setupClients();
   const { default: piIntercomExtension } = await import("./index.ts");
