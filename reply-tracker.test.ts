@@ -147,14 +147,14 @@ test("replyTo resolves the exact pending ask", () => {
   assert.throws(() => tracker.resolveReplyTarget({ to: "planner", replyTo: "ask-2" }, 1002), /is not from/);
 });
 
-test("replyTo cannot override a conflicting exact sender ID (PR5-CR-24)", () => {
+test("replyTo preserves exact-name precedence over another sender ID prefix (PR6-T21)", () => {
   const tracker = new ReplyTracker();
-  tracker.recordIncomingMessage(createSession("worker", "first"), createMessage("ask-1", "First"), 1000);
-  tracker.recordIncomingMessage(createSession("worker-2", "worker"), createMessage("ask-2", "Second"), 1000);
+  tracker.recordIncomingMessage(createSession("reviewer-1", "reviewer"), createMessage("ask-1", "Exact name"), 1000);
+  tracker.recordIncomingMessage(createSession("reviewer-2", "other"), createMessage("ask-2", "Prefix only"), 1000);
 
-  assert.throws(() => tracker.resolveReplyTarget({ to: "worker", replyTo: "ask-2" }, 1001));
-  assert.equal(tracker.resolveReplyTarget({ to: "worker", replyTo: "ask-1" }, 1001).from.id, "worker");
-  assert.equal(tracker.resolveReplyTarget({ to: "work", replyTo: "ask-2" }, 1001).from.id, "worker-2");
+  assert.throws(() => tracker.resolveReplyTarget({ to: "reviewer", replyTo: "ask-2" }, 1001), /is not from/);
+  assert.equal(tracker.resolveReplyTarget({ to: "reviewer", replyTo: "ask-1" }, 1001).from.id, "reviewer-1");
+  assert.equal(tracker.resolveReplyTarget({ to: "review", replyTo: "ask-2" }, 1001).from.id, "reviewer-2");
 });
 
 test("reply errors when no context and no pending asks", () => {
@@ -246,6 +246,22 @@ test("findUniquePendingAskFrom returns null when there is no match", () => {
   tracker.recordIncomingMessage(createSession("planner-id", "planner"), createMessage("ask-1", "Need a decision"), 1000);
 
   assert.equal(tracker.findUniquePendingAskFrom("reviewer-id", 1001), null);
+});
+
+test("findUniquePendingAskFrom idOnly does not match an unrelated namesake (PR6-T22)", () => {
+  const tracker = new ReplyTracker();
+  tracker.recordIncomingMessage(createSession("namesake-session", "resolved-session"), createMessage("namesake-ask", "Wrong recipient"), 1000);
+
+  assert.equal(tracker.findUniquePendingAskFrom("resolved-session", 1001, { idOnly: true }), null);
+  assert.equal(tracker.findUniquePendingAskFrom("resolved-session", 1001)?.message.id, "namesake-ask");
+});
+
+test("findUniquePendingAskFrom idOnly keeps only exact-ID pending asks live (PR6-T22)", () => {
+  const tracker = new ReplyTracker();
+  tracker.recordIncomingMessage(createSession("resolved-session", "another-name"), createMessage("exact-ask", "Right recipient"), 1000);
+  tracker.recordIncomingMessage(createSession("namesake-session", "resolved-session"), createMessage("namesake-ask", "Wrong recipient"), 1001);
+
+  assert.equal(tracker.findUniquePendingAskFrom("resolved-session", 1002, { idOnly: true })?.message.id, "exact-ask");
 });
 
 test("findUniquePendingAskFrom returns null when the sole match has expired", () => {

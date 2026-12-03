@@ -5,7 +5,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import { Socket } from "node:net";
+import { createServer, Socket } from "node:net";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Component, TuiMouseEvent } from "@earendil-works/pi-tui";
@@ -43,6 +43,7 @@ const previousUserProfile = process.env.USERPROFILE;
 const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 const previousHerdrPaneId = process.env.HERDR_PANE_ID;
 const previousHcTerminalId = process.env.HC_TERMINAL_ID;
+const previousIntercomScopeId = process.env.PI_INTERCOM_SCOPE_ID;
 process.env.HOME = sharedHomeDir;
 process.env.USERPROFILE = sharedHomeDir;
 process.env.PI_CODING_AGENT_DIR = fixtureAgentDir;
@@ -50,6 +51,7 @@ process.env.PI_CODING_AGENT_DIR = fixtureAgentDir;
 // Herdr pane or Herdr app terminal. Individual Herdr integration cases register an explicit pane id.
 delete process.env.HERDR_PANE_ID;
 delete process.env.HC_TERMINAL_ID;
+delete process.env.PI_INTERCOM_SCOPE_ID;
 const { IntercomClient, IntercomSessionHeldError } = await import("./broker/client.ts");
 const { getTsxLoaderPath } = await import("./broker/spawn.ts");
 const tsxImportArgs = ["--import", pathToFileURL(getTsxLoaderPath()).href];
@@ -65,6 +67,8 @@ process.on("exit", () => {
   else process.env.HERDR_PANE_ID = previousHerdrPaneId;
   if (previousHcTerminalId === undefined) delete process.env.HC_TERMINAL_ID;
   else process.env.HC_TERMINAL_ID = previousHcTerminalId;
+  if (previousIntercomScopeId === undefined) delete process.env.PI_INTERCOM_SCOPE_ID;
+  else process.env.PI_INTERCOM_SCOPE_ID = previousIntercomScopeId;
   rmSync(sharedHomeDir, { recursive: true, force: true });
 });
 
@@ -563,7 +567,7 @@ async function setupClients(brokerPreload?: string) {
       lastActivity: Date.now(),
     });
 
-    return { planner, orchestrator, cleanup };
+    return { planner, orchestrator, cleanup, broker };
   } catch (error) {
     await cleanup();
     throw error;
@@ -899,6 +903,110 @@ test("a session refused for a held id stops retrying, tells the user once, and r
   } finally {
     await harness.emitLifecycle("session_shutdown");
     await holder.disconnect().catch(() => undefined);
+    otherProcess.kill();
+    await cleanup();
+  }
+});
+
+test("a resolved recipient cannot capture another sender's namesake ask (PR6-T22)", { concurrency: false }, async () => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { cleanup } = await setupClients();
+  const targetId = "resolved-recipient-target";
+  const replierId = "resolved-recipient-replier";
+  const target = createExtensionHarness(targetId, { sessionId: targetId });
+  const replier = createExtensionHarness(replierId, { sessionId: replierId });
+  const namesake = new IntercomClient();
+  const namesakeReplies: Message[] = [];
+  const controller = new AbortController();
+  let targetSettled = false;
+  let asking: Promise<CapturedToolResult> | undefined;
+  try {
+    for (const harness of [target, replier]) {
+      piIntercomExtension(harness.pi as never);
+      await harness.emitLifecycle("session_start");
+    }
+    await namesake.connect({ name: targetId, cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() }, "resolved-recipient-namesake");
+    namesake.on("message", (_from, message) => namesakeReplies.push(message));
+    await waitForSessionId(namesake, replierId);
+    await waitForSessionId(namesake, targetId);
+    const targetTool = target.tools.find((candidate) => candidate.name === "intercom")!;
+    asking = targetTool.execute("resolved-recipient-target-ask", { action: "ask", to: replierId, message: "Target question" }, controller.signal, undefined, target.ctx)
+      .then((result) => { targetSettled = true; return result; });
+    assert.equal((await namesake.send(replierId, { messageId: "resolved-recipient-namesake-ask", text: "Namesake question", expectsReply: true })).delivered, true);
+    await waitForCondition(() => replier.sentMessages.filter((entry) => entry.message.customType === "intercom_message").length === 2, "both pending asks");
+    const replierTool = replier.tools.find((candidate) => candidate.name === "intercom")!;
+    const delivery = await replierTool.execute("resolved-recipient-delivery", { action: "send", to: targetId, message: "Ordinary delivery" }, undefined, undefined, replier.ctx);
+    assert.match(delivery.content[0]?.text ?? "", /reply sent|delivered/i);
+    await waitForCondition(() => targetSettled || namesakeReplies.length > 0, "reply routing to settle");
+    assert.equal(targetSettled, true);
+    assert.deepEqual(namesakeReplies, []);
+  } finally {
+    controller.abort();
+    await asking?.catch(() => undefined);
+    await Promise.all([target.emitLifecycle("session_shutdown"), replier.emitLifecycle("session_shutdown")]);
+    await namesake.disconnect().catch(() => undefined);
+    await cleanup();
+  }
+});
+
+test("switching pools clears a held-session block so reconnect can recover (PR6-T16)", { concurrency: false, skip: process.platform === "win32" }, async () => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { cleanup, broker } = await setupClients();
+  const otherProcess = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+  const holder = new IntercomClient();
+  const observer = new IntercomClient();
+  const notifications: string[] = [];
+  const harness = createExtensionHarness("pool-held-reconnect-worker", {
+    sessionId: "pool-held-reconnect-session",
+    hasUI: true,
+    ui: { notify: (message: string) => { notifications.push(message); } },
+  });
+  const socketPath = path.join(fixtureAgentDir, "intercom", "broker.sock");
+  let blocker: ReturnType<typeof createServer> | undefined;
+  const blockerSockets = new Set<Socket>();
+  let replacement: ChildProcess | undefined;
+  try {
+    await withIntercomScope(undefined, async () => {
+      await holder.connect({ name: "holder", cwd: "/elsewhere", model: "test", pid: otherProcess.pid!, startedAt: Date.now(), lastActivity: Date.now() }, "pool-held-reconnect-session");
+      piIntercomExtension(harness.pi as never);
+      await harness.emitLifecycle("session_start");
+      await waitForCondition(() => notifications.some((message) => message.includes("held by process")), "initial held-session notification");
+
+      const stopped = once(broker, "exit");
+      broker.kill("SIGTERM");
+      await stopped;
+      blocker = createServer((socket) => {
+        blockerSockets.add(socket);
+        socket.on("close", () => blockerSockets.delete(socket));
+      });
+      blocker.listen(socketPath);
+      await once(blocker, "listening");
+      await harness.commands.get("intercom-pool")!("pool-held-reconnect-target", harness.ctx);
+      assert.ok(notifications.some((message) => message.includes("intercom is unavailable")));
+
+      for (const socket of blockerSockets) socket.destroy();
+      await new Promise<void>((resolve, reject) => blocker!.close((error) => error ? reject(error) : resolve()));
+      blocker = undefined;
+      rmSync(socketPath, { force: true });
+      replacement = spawn(process.execPath, [...tsxImportArgs, path.join(repoDir, "broker", "broker.ts")], {
+        cwd: repoDir, env: fixtureChildEnv(), stdio: ["ignore", "pipe", "pipe"],
+      });
+      await waitForBrokerReady(replacement);
+      await observer.connect({ name: "pool-held-reconnect-observer", cwd: repoDir, model: "test", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() });
+      await waitForSessionId(observer, "pool-held-reconnect-session");
+    });
+  } finally {
+    await harness.emitLifecycle("session_shutdown");
+    await Promise.all([holder.disconnect().catch(() => undefined), observer.disconnect().catch(() => undefined)]);
+    if (blocker) {
+      for (const socket of blockerSockets) socket.destroy();
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    }
+    if (replacement && replacement.exitCode === null && replacement.signalCode === null) {
+      const stopped = once(replacement, "exit");
+      replacement.kill("SIGTERM");
+      await stopped;
+    }
     otherProcess.kill();
     await cleanup();
   }
@@ -1970,6 +2078,76 @@ test("broker keeps flushed mail queued until the receiving socket proves receipt
   }
 });
 
+for (const operation of ["supersede", "cancel"] as const) {
+  test(`an unwritten ${operation} control preserves unproven mailbox delivery (PR6-${operation === "cancel" ? "B1" : "T3-B2"})`, { concurrency: false }, async (t) => {
+    const messageId = `unwritten-${operation}-original`;
+    const preload = path.join(sharedHomeDir, `${messageId}.mjs`);
+    writeFileSync(preload, `
+      import { Socket } from "node:net";
+      const write = Socket.prototype.write;
+      let receiver;
+      Socket.prototype.write = function (chunk, ...args) {
+        if (Buffer.isBuffer(chunk) && chunk.length >= 4 && chunk.readUInt32BE() === chunk.length - 4) {
+          const frame = JSON.parse(chunk.toString("utf8", 4));
+          if (frame.type === "message" && frame.message?.id === ${JSON.stringify(messageId)}) {
+            const accepted = write.call(this, chunk, ...args);
+            receiver = this;
+            Object.defineProperty(this, "writableEnded", { configurable: true, get: () => true });
+            return accepted;
+          }
+          if ((frame.type === "delivery_failed" || frame.type === "delivered")
+            && (frame.messageId === ${JSON.stringify(messageId)} || frame.messageId === ${JSON.stringify(messageId + "-replacement")}) && receiver) {
+            const accepted = write.call(this, chunk, ...args);
+            const closing = receiver;
+            queueMicrotask(() => {
+              Object.defineProperty(closing, "writableEnded", { configurable: true, get: () => false });
+              closing.destroy();
+            });
+            return accepted;
+          }
+        }
+        return write.call(this, chunk, ...args);
+      };
+    `);
+    const { planner, cleanup } = await setupClients(preload);
+    const targetId = `${messageId}-target`;
+    let target = await connectRawFixture(t, cleanup, targetId, targetId, { acknowledgesReceipts: true });
+    const received: string[] = [];
+    const attachReader = () => target.socket.on("data", createMessageReader((value) => {
+      const frame = value as BrokerMessage;
+      if (frame.type === "message") received.push(frame.message.id);
+    }, (error) => { throw error; }));
+    attachReader();
+    const registration = { acknowledgesReceipts: true };
+    try {
+      target.socket.destroy();
+      await waitForNoSessionId(planner, targetId);
+      assert.equal((await planner.send(targetId, { messageId, text: "Keep the original" })).delivery, "queued");
+      target = await connectRawFixture(t, cleanup, targetId, targetId, registration);
+      attachReader();
+      await waitForCondition(() => received.length === 1, "unproven mailbox delivery");
+
+      if (operation === "supersede") {
+        const replacement = await planner.send(targetId, { messageId: `${messageId}-replacement`, text: "Replacement", supersedes: messageId });
+        assert.deepEqual({ delivered: replacement.delivered, code: replacement.code }, { delivered: false, code: "E_TARGET_WRITE" });
+      } else {
+        const cancelled = await planner.cancelMessage(messageId);
+        assert.deepEqual({ delivered: cancelled.delivered, code: cancelled.code }, { delivered: false, code: "E_TARGET_WRITE" });
+      }
+
+      target.socket.destroy();
+      await waitForNoSessionId(planner, targetId);
+      target = await connectRawFixture(t, cleanup, targetId, targetId, registration);
+      attachReader();
+      await waitForCondition(() => received.filter((id) => id === messageId).length === 2, "original redelivery after reconnect");
+    } finally {
+      target.socket.destroy();
+      await cleanup();
+      rmSync(preload, { force: true });
+    }
+  });
+}
+
 for (const disposition of ["refused", "cancelled", "superseded"] as const) {
   test(`broker does not redeliver unconfirmed queued mail once ${disposition}`, { concurrency: false }, async () => {
     const { planner, cleanup } = await setupClients();
@@ -2263,13 +2441,13 @@ test("an allowed retry survives replay history pressure without weakening termin
 
     const changed = await planner.send(targetId, { ...mail, text: "Changed" });
     const identicalRetry = planner.send(targetId, mail);
-    await waitForCondition(() => received.filter(({ id }) => id === mail.messageId).length > 1, "identical retry", 100).catch(() => undefined);
+    await waitForCondition(() => received.filter(({ id }) => id === mail.messageId).length > 1, "identical retry", 1000);
     target.sendMessageReceipt({ messageId: mail.messageId, status: "receiver_received", timestamp: Date.now() });
     const identical = await identicalRetry;
 
     const finalInitial = await planner.send(targetId, finalMail);
     const finalSend = planner.send(targetId, finalMail);
-    await waitForCondition(() => received.filter(({ id }) => id === finalMail.messageId).length > 1, "final retry", 100).catch(() => undefined);
+    await waitForCondition(() => received.filter(({ id }) => id === finalMail.messageId).length > 1, "final retry", 1000);
     target.sendMessageReceipt({ messageId: finalMail.messageId, status: "expired", timestamp: Date.now() });
     const finalResult = await finalSend;
 
@@ -3050,17 +3228,21 @@ test("broker returns an oversized list error without disconnecting clients", { c
   const { planner, orchestrator, cleanup } = await setupClients();
   try {
     const status = "x".repeat(550_000);
-    const plannerUpdate = once(orchestrator, "presence_update");
+    const plannerUpdate = once(orchestrator, "presence_update", { signal: AbortSignal.timeout(1000) });
     planner.updatePresence({ status });
     await plannerUpdate;
-    const orchestratorUpdate = once(planner, "presence_update");
+    const orchestratorUpdate = once(planner, "presence_update", { signal: AbortSignal.timeout(1000) });
     orchestrator.updatePresence({ status });
     await orchestratorUpdate;
     await assert.rejects(planner.listSessions({ timeoutMs: 1000 }), { code: "E_SESSION_LIST_TOO_LARGE" });
-    const recovered = once(planner, "presence_update");
+    // Exact-ID delivery must not depend on the oversized roster that just failed (PR6-T7).
+    const delivered = once(orchestrator, "message", { signal: AbortSignal.timeout(1000) });
+    assert.equal((await planner.send(orchestrator.sessionId!, { text: "Exact ID still routes", exactId: true })).delivered, true);
+    await delivered;
+    const recovered = once(planner, "presence_update", { signal: AbortSignal.timeout(1000) });
     orchestrator.updatePresence({ status: "normal" });
-    await recovered;
-    assert.equal((await waitForSessionId(planner, orchestrator.sessionId!)).status, "normal");
+    const [recoveredPresence] = await recovered as [SessionInfo];
+    assert.equal(recoveredPresence.status, "normal");
     assert.equal(orchestrator.isConnected(), true);
   } finally {
     await cleanup();
@@ -3097,7 +3279,7 @@ test("broker keeps the requester connected when an exact-limit list request cann
   assert.equal(fallback?.type, "error");
   assert.equal(fallback.code, "E_SESSION_LIST_TOO_LARGE");
 
-  const plannerRecovered = once(orchestrator, "presence_update");
+  const plannerRecovered = once(orchestrator, "presence_update", { signal: AbortSignal.timeout(1000) });
   planner.updatePresence({ status: "normal" });
   await plannerRecovered;
   const recovered = await list("recovered");
@@ -6523,6 +6705,61 @@ test("a blocking ask owns the reply slot during name-prefix fallback (PR5-CR-17)
   } finally {
     controller.abort();
     fallback.resolve();
+    IntercomClient.prototype.send = originalSend;
+    IntercomClient.prototype.listSessions = originalList;
+    orchestrator.off("message", collectQuestion);
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
+test("abort during client target lookup prevents the ask from being published (PR6-T14)", { concurrency: false }, async () => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { orchestrator, cleanup } = await setupClients();
+  const senderId = "abort-target-lookup-worker";
+  const harness = createExtensionHarness(senderId, { sessionId: senderId });
+  const originalList = IntercomClient.prototype.listSessions;
+  const originalSend = IntercomClient.prototype.send;
+  const roster = Promise.withResolvers<void>();
+  const controller = new AbortController();
+  const questions: Message[] = [];
+  let blockNextList = false;
+  let rosterEntered = false;
+  const collectQuestion = (_from: SessionInfo, message: Message) => { questions.push(message); };
+  orchestrator.on("message", collectQuestion);
+  IntercomClient.prototype.send = async function (to, options) {
+    if (this.sessionId === senderId) blockNextList = true;
+    return originalSend.call(this, to, options);
+  };
+  IntercomClient.prototype.listSessions = async function (options) {
+    if (this.sessionId === senderId && blockNextList) {
+      blockNextList = false;
+      rosterEntered = true;
+      await roster.promise;
+    }
+    return originalList.call(this, options);
+  };
+  let asking: Promise<CapturedToolResult> | undefined;
+  let settled = false;
+  try {
+    piIntercomExtension(harness.pi as never);
+    await harness.emitLifecycle("session_start");
+    const tool = harness.tools.find((candidate) => candidate.name === "intercom")!;
+    asking = tool.execute("abort-target-lookup-ask", { action: "ask", to: orchestrator.sessionId!, message: "Cancel before routing" }, controller.signal, undefined, harness.ctx)
+      .then((result) => { settled = true; return result; });
+    await waitForCondition(() => rosterEntered, "client send to enter its roster lookup");
+    controller.abort();
+    roster.resolve();
+    await waitForCondition(() => settled || questions.length > 0, "aborted ask to settle or reach the recipient");
+    const question = questions[0];
+    if (question) await orchestrator.send(senderId, { text: "Late answer", replyTo: question.id });
+    const firstOutcome = await asking;
+    assert.match(firstOutcome.content[0]?.text ?? "", /Cancelled/);
+    assert.deepEqual(questions, []);
+  } finally {
+    controller.abort();
+    roster.resolve();
+    await asking?.catch(() => undefined);
     IntercomClient.prototype.send = originalSend;
     IntercomClient.prototype.listSessions = originalList;
     orchestrator.off("message", collectQuestion);

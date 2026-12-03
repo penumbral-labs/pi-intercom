@@ -294,25 +294,28 @@ test("Pi fixture polls the roster serially and propagates request failures", asy
 
 test("Pi fixture cleanup completes after its broker has already exited", async () => {
   const fixture = await setupFixture();
-  const pid = Number(readFileSync(path.join(runtimeAgentDir, "intercom", "broker.pid"), "utf8"));
-  assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid);
-  process.kill(pid, "SIGTERM");
-  await waitFor(() => {
-    try {
-      process.kill(pid, 0);
-      return false;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
-      throw error;
-    }
-  }, "broker process exit");
-
   let watchdog: ReturnType<typeof setTimeout> | undefined;
+  let cleanedUp: Promise<void> | undefined;
+  const cleanup = () => cleanedUp ??= fixture.cleanup();
   try {
+    const pid = Number(readFileSync(path.join(runtimeAgentDir, "intercom", "broker.pid"), "utf8"));
+    assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid);
+    process.kill(pid, "SIGTERM");
+    await waitFor(() => {
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+        throw error;
+      }
+    }, "broker process exit");
+
     const pending = new Promise<string>((resolve) => { watchdog = setTimeout(() => resolve("pending"), 250); });
-    assert.equal(await Promise.race([fixture.cleanup().then(() => "complete"), pending]), "complete");
+    assert.equal(await Promise.race([cleanup().then(() => "complete"), pending]), "complete");
   } finally {
     clearTimeout(watchdog);
+    await cleanup();
   }
 });
 

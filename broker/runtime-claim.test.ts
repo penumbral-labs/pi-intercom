@@ -102,7 +102,11 @@ test("broker process leaves a live incompatible Unix endpoint and PID file untou
     ], {
       env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
       timeout: 2_000,
-    }), { code: 1 });
+    }), (error) => {
+      assert.equal((error as { code?: unknown }).code, 1);
+      assert.match(String((error as { stderr?: unknown }).stderr), /occupied intercom broker endpoint/i);
+      return true;
+    });
     assert.equal(readFileSync(pidPath, "utf8"), pidRecord);
     assert.equal(statSync(endpoint).ino, before.ino);
   } finally {
