@@ -738,7 +738,14 @@ export class IntercomClient extends EventEmitter {
     }
 
     const resolveTarget = async (): Promise<{ id: string; epoch: string } | null> => {
-      const sessions = await this.listSessions();
+      let sessions: SessionInfo[];
+      try {
+        sessions = await this.listSessions();
+      } catch (error) {
+        // Exact-ID routing is broker-owned; an oversized roster must not block it.
+        if (exactId && error instanceof SessionListError && error.code === "E_SESSION_LIST_TOO_LARGE") return null;
+        throw error;
+      }
       const byId = sessions.find((session) => session.id === to);
       if (options.exactId) return byId?.endpointEpoch ? { id: byId.id, epoch: byId.endpointEpoch } : null;
       const byName = byId ? [] : sessions.filter((session) => session.name?.toLowerCase() === to.toLowerCase());
