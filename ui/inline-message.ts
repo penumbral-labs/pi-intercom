@@ -1,7 +1,8 @@
-import type { Component } from "@earendil-works/pi-tui";
+import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import type { SessionInfo, Message } from "../types.ts";
+import { relaySenderName } from "../cross-machine-envelope.ts";
 
 export class InlineMessageComponent implements Component {
   private from: SessionInfo;
@@ -9,7 +10,9 @@ export class InlineMessageComponent implements Component {
   private theme: Theme;
   private replyCommand?: string;
   private bodyText?: string;
-  private collapsed: boolean;
+  private collapsedPreview?: string;
+  private wrappedBody?: { width: number; lines: string[] };
+  private rendered?: { width: number; collapsed: boolean; lines: string[] };
 
   constructor(
     from: SessionInfo,
@@ -18,89 +21,128 @@ export class InlineMessageComponent implements Component {
     replyCommand?: string,
     bodyText?: string,
     collapsed = false,
+    private expansionState: { expanded: boolean } = { expanded: !collapsed },
   ) {
     this.from = from;
     this.message = message;
     this.theme = theme;
     this.replyCommand = replyCommand;
     this.bodyText = bodyText;
-    this.collapsed = collapsed;
   }
 
-  invalidate(): void {}
+  invalidate(): void {
+    this.rendered = undefined;
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (event.type !== "click" || event.button !== "left"
+      || event.shift || event.alt || event.ctrl || (event.clickCount ?? 1) !== 1) {
+      return undefined;
+    }
+    this.expansionState.expanded = !this.expansionState.expanded;
+    return { handled: true, render: true };
+  }
 
   render(width: number): string[] {
+    const collapsed = !this.expansionState.expanded;
+    const cached = this.rendered;
+    if (cached && cached.width === width && cached.collapsed === collapsed) return cached.lines;
+    const lines = this.renderLines(width, collapsed);
+    this.rendered = { width, collapsed, lines };
+    return lines;
+  }
+
+  private renderLines(width: number, collapsed: boolean): string[] {
+    const remoteSender = this.message.crossMachine && relaySenderName(this.message.crossMachine.origin);
+    const senderName = remoteSender
+      ? `${remoteSender} · unverified cross-machine`
+      : this.from.name || this.from.id.slice(0, 8);
+    const replyLabel = remoteSender
+      ? `To send a new message to ${remoteSender}:`
+      : "To reply:";
     const lines: string[] = [];
     const borderChar = "─";
-    const senderName = this.from.name || this.from.id.slice(0, 8);
     if (width < 3) {
       return [truncateToWidth(`From ${senderName}`, width)];
     }
     const bodyWidth = Math.max(1, width - 2);
 
-    const header = ` 📨 From: ${senderName} (${this.from.cwd}) `;
-    const headerText = truncateToWidth(this.collapsed ? `${header} Ctrl+O expands ` : header, bodyWidth, "");
+    const header = ` From: ${senderName} (${this.from.cwd}) `;
+    const headerText = truncateToWidth(collapsed ? `${header} Ctrl+O expands ` : header, bodyWidth, "");
     const headerPadding = Math.max(0, bodyWidth - visibleWidth(headerText));
-    lines.push(this.theme.fg("accent", `╭${headerText}${borderChar.repeat(headerPadding)}╮`));
+    lines.push(
+      this.theme.fg("muted", "╭") +
+        this.theme.fg("toolTitle", headerText) +
+        this.theme.fg("muted", `${borderChar.repeat(headerPadding)}╮`),
+    );
 
-    if (this.collapsed) {
-      const preview = (this.bodyText || this.message.content.text).replace(/\s+/g, " ").trim();
-      const previewText = truncateToWidth(preview, bodyWidth, "");
-      const previewPadding = Math.max(0, bodyWidth - visibleWidth(previewText));
-      lines.push(this.theme.fg("accent", `│${previewText}${" ".repeat(previewPadding)}│`));
+    const frameLine = (content: string): string => {
+      const text = truncateToWidth(content, bodyWidth, "");
+      const padding = Math.max(0, bodyWidth - visibleWidth(text));
+      return this.theme.fg("muted", "│") + text + this.theme.fg("muted", `${" ".repeat(padding)}│`);
+    };
+
+    if (collapsed) {
+      this.collapsedPreview ??= (this.bodyText || this.message.content.text).replace(/\s+/g, " ").trim();
+      lines.push(frameLine(this.theme.fg("text", this.collapsedPreview)));
 
       const meta: string[] = [];
-      if (this.replyCommand) meta.push(`↩ To reply: ${this.replyCommand}`);
+      if (this.replyCommand) meta.push(`${replyLabel} ${this.replyCommand}`);
       if (this.message.content.attachments?.length) {
         const count = this.message.content.attachments.length;
-        meta.push(`📎 ${count} attachment${count === 1 ? "" : "s"}`);
+        meta.push(`${count} attachment${count === 1 ? "" : "s"}`);
       }
-      if (this.message.replyTo && !this.message.expectsReply) meta.push(`↳ Reply to ${this.message.replyTo.slice(0, 8)}`);
-      meta.push("Ctrl+O to expand");
+      if (this.message.provenance?.type === "extension_outbox") meta.push(`Via ${this.message.provenance.extensionName}`);
+      if (this.message.replyTo && !this.message.expectsReply) meta.push(`Reply to ${this.message.replyTo.slice(0, 8)}`);
+      if (this.message.lateReplyTo) meta.push(`Late reply to ${this.message.lateReplyTo.slice(0, 8)}`);
+      meta.push("Ctrl+O to expand · Click message (fullscreen)");
 
-      const metaText = truncateToWidth(this.theme.fg("dim", ` ${meta.join(" · ")}`), bodyWidth, "");
-      const metaPadding = Math.max(0, bodyWidth - visibleWidth(metaText));
-      lines.push(this.theme.fg("accent", `│${metaText}${" ".repeat(metaPadding)}│`));
-      lines.push(this.theme.fg("accent", `╰${borderChar.repeat(bodyWidth)}╯`));
+      lines.push(frameLine(this.theme.fg("dim", ` ${meta.join(" · ")}`)));
+      lines.push(this.theme.fg("muted", `╰${borderChar.repeat(bodyWidth)}╯`));
       return lines;
     }
 
-    const contentLines = wrapTextWithAnsi(this.bodyText || this.message.content.text, bodyWidth);
-    for (const line of contentLines) {
-      const text = truncateToWidth(line, bodyWidth, "");
-      const padding = Math.max(0, bodyWidth - visibleWidth(text));
-      lines.push(this.theme.fg("accent", `│${text}${" ".repeat(padding)}│`));
+    if (this.wrappedBody?.width !== bodyWidth) {
+      this.wrappedBody = {
+        width: bodyWidth,
+        lines: wrapTextWithAnsi(this.bodyText || this.message.content.text, bodyWidth),
+      };
+    }
+    for (const line of this.wrappedBody.lines) {
+      lines.push(frameLine(this.theme.fg("text", line)));
     }
 
     if (this.replyCommand) {
-      lines.push(this.theme.fg("accent", `│${" ".repeat(bodyWidth)}│`));
-      const replyLines = wrapTextWithAnsi(this.theme.fg("dim", ` ↩ To reply: ${this.replyCommand}`), bodyWidth);
+      lines.push(frameLine(""));
+      const replyLines = wrapTextWithAnsi(this.theme.fg("dim", ` ${replyLabel} ${this.replyCommand}`), bodyWidth);
       for (const line of replyLines) {
-        const text = truncateToWidth(line, bodyWidth, "");
-        const padding = Math.max(0, bodyWidth - visibleWidth(text));
-        lines.push(this.theme.fg("accent", `│${text}${" ".repeat(padding)}│`));
+        lines.push(frameLine(line));
       }
     }
 
     if (this.message.content.attachments?.length) {
-      lines.push(this.theme.fg("accent", `│${" ".repeat(bodyWidth)}│`));
+      lines.push(frameLine(""));
       for (const att of this.message.content.attachments) {
-        const label = this.theme.fg("dim", ` 📎 ${att.name}`);
-        const text = truncateToWidth(label, bodyWidth, "");
-        const padding = Math.max(0, bodyWidth - visibleWidth(text));
-        lines.push(this.theme.fg("accent", `│${text}${" ".repeat(padding)}│`));
+        lines.push(frameLine(this.theme.fg("dim", ` Attachment: ${att.name}`)));
       }
     }
 
     if (this.message.replyTo && !this.message.expectsReply) {
-      lines.push(this.theme.fg("accent", `│${" ".repeat(bodyWidth)}│`));
-      const reply = this.theme.fg("dim", ` ↳ Reply to ${this.message.replyTo.slice(0, 8)}`);
-      const text = truncateToWidth(reply, bodyWidth, "");
-      const padding = Math.max(0, bodyWidth - visibleWidth(text));
-      lines.push(this.theme.fg("accent", `│${text}${" ".repeat(padding)}│`));
+      lines.push(frameLine(""));
+      lines.push(frameLine(this.theme.fg("dim", ` Reply to ${this.message.replyTo.slice(0, 8)}`)));
     }
 
-    lines.push(this.theme.fg("accent", `╰${borderChar.repeat(bodyWidth)}╯`));
+    if (this.message.lateReplyTo) {
+      lines.push(frameLine(""));
+      lines.push(frameLine(this.theme.fg("dim", ` Late reply to ${this.message.lateReplyTo.slice(0, 8)}`)));
+    }
+
+    if (this.message.provenance?.type === "extension_outbox") {
+      lines.push(frameLine(""));
+      lines.push(frameLine(this.theme.fg("dim", ` Via extension: ${this.message.provenance.extensionName}`)));
+    }
+
+    lines.push(this.theme.fg("muted", `╰${borderChar.repeat(bodyWidth)}╯`));
 
     return lines;
   }

@@ -2,19 +2,362 @@
 
 All notable changes to the `pi-intercom` extension will be documented in this file.
 
+## Penumbral Labs fork on upstream 0.19.0
+
+- Hard fork of `nicobailon/pi-intercom` at v0.19.0, with no further upstream syncs; it becomes memodyne's message bus in north-star milestone 4.
+- Acknowledge but do not inject replies to cancelled or timed-out asks, including supervisor asks.
+- Use the pi-subagents 0.90.0 event contract to detach foreground children for Intercom coordination when a route is available. Cancellation and supersession still suppress a message while it waits for detach. The installed parallel runner does not expose a detach route; real parallel detach needs a pi-subagents follow-up.
+- Keep Intercom's supervisor fallback when the legacy native-channel metadata is incomplete or its child index is malformed. Keep local relays inactive while Intercom is disabled or stopped, and restore delivery and acknowledgements on restart.
+- Cap open asks at 16 per sender and 512 globally, reject duplicate pending ask IDs, and allow one reply-and-ask handoff per slot at the global cap only when the target supports receipts. Only the successor's own receipt proof makes it eligible for another handoff, even if its predecessor was cancelled or expired. During handoffs the broker can temporarily hold up to twice the live global cap (1,024 records). Pending-ask files left on disk after a restart are bounded by TTL, not by the ask cap.
+- Save an ask's reply route before delivering the question. If saving fails, refuse the ask without sending it or disconnecting either peer.
+- A reply's receipt releases only the ask that reply answered, even if another sender has since reused the ask ID.
+- Integration tests report broker startup failures instead of hanging when the broker exits before it is ready.
+- When a receiver confirms it dropped an ask before taking delivery, report cancellation or supersession immediately instead of an unknown, retryable timeout.
+- Refuse duplicate in-flight cancellations and keep late cancel responses from being mistaken for send results.
+- On a pre-0.19 fork broker without `exact-send-v1`, send results still settle and the client refuses message cancellation locally with `E_CANCEL_UNSUPPORTED`.
+- Named scopes require the fork broker's pre-registration capability check. The client refuses scoped connections to older brokers, including stock upstream v0.19.0, with `E_SCOPE_UNSUPPORTED` before joining the roster; default-scope registration is unchanged.
+- On restart, remove temporary ask files only if their writer's PID is no longer running. PID reuse can defer cleanup until a later restart; saved asks and unrelated files are untouched.
+- Enforce the frame size limit on output; refuse oversized broker-wrapped messages without disconnecting peers or leaving an open ask. Contain oversized presence and list responses, and omit oversized receipt diagnostics without changing delivery outcomes.
+- Disambiguate Windows named pipes across agent directories and reject ask timeouts above Node's maximum timer delay.
+
+### Routing and delivery
+
+- Resolve SSH relay recipients against the receiving intercom roster rather than Herdr transcript IDs, and refuse ambiguous names with `E_RELAY_TARGET_AMBIGUOUS` in both the CLI and the Pi tool. (PR5-CR-26, I2H-reviewer-7)
+- Deliver SSH relay v1 messages without waking the recipient; v1 cannot carry a reply ID that matches an active ask. (PR5-ARCH-2)
+- Session addresses shown by `intercom list` no longer point at a different session whose name matches an ID prefix.
+- On a stock v0.19.0 broker, configured supervisor sends by exact ID are refused with `E_EXACT_ID_UNSUPPORTED` rather than risk reaching a namesake. Ordinary sends are unchanged. (I2H-reviewer-2)
+- Queued exact-ID mail goes only to that ID, not to a namesake in the same directory. Ordinary mailbox continuity is unchanged. (PR5-CR-14)
+- Moving a directory symlink after registration cannot redirect queued mail to a namesake in a different project. (I2H-reviewer-1)
+- Retrying a message ID in a different routing mode is refused rather than changing the original delivery contract. (I2H-reviewer-3)
+- A message ID awaiting receipt proof remains reserved even if the sender disconnects or replay history fills, so a late receipt cannot confirm a different delivery. (I2H-reviewer-4)
+- Receipt retries keep their reservation in their own receipt window, and an invited identical retry remains allowed after replay-history eviction while changed, cancelled, refused, or superseded deliveries stay refused. (I2J-reviewer-1, I2J-reviewer-2)
+- Queued mail for a runtime fallback alias stays with the original session ID instead of transferring to a namesake. (PR5-CR-1)
+- Mailbox delivery to a receipt-capable receiver stays queued until receipt proof; an unconfirmed delivery can be retried when the receiver reconnects. (PR5-ARCH-3)
+- Retrying a queued message ID after replay history expires or fills no longer adds a second mailbox copy. (PR5-CR-3)
+- The broker rejects conflicting live message IDs with `E_MESSAGE_ID_REUSE` before writing or queuing a second delivery. (PR5-CR-7)
+- Reordering keys in attachments or provenance no longer prevents a same-ID replay; attachment order and authored values still matter. (PR5-CR-27)
+
+### Asks, replies, and pool changes
+
+- A blocking ask keeps its reply slot during name-prefix fallback, so overlapping asks cannot send questions and lose both replies.
+- Replying with a conflicting exact sender ID can no longer redirect a reply selected by a `replyTo` prefix.
+- Scoped pending asks use separate files so they cannot overwrite default-scope pending asks. (PR5-CR-8)
+- Switching intercom pools expires queued inbound work on its original connection instead of injecting it in the new pool. Returning to a pool does not inject a redelivery if that pool already accepted the message. (I2H-reviewer-5)
+- Extensions switching pools start without stale state or owner snapshots from the old pool.
+- A delayed outbox confirmation no longer consumes a new runtime’s request that reuses the same ID.
+
+### Round 12 delivery and reply fixes
+
+- Failed cancel or supersede control writes now report failure without clearing the original delivery's mailbox and receipt tracking. (PR5-CR2-B1, PR5-CR2-T3/B2)
+- Exact-ID sends still reach their recipient when the roster is too large to list; other roster failures and ordinary sends are unchanged. (PR5-CR2-T7)
+- Cancelling an ask during recipient lookup prevents a late send, and switching pools clears a held-session block so reconnect can recover. (PR5-CR2-T14, PR5-CR2-T16)
+- Explicit replies preserve exact sender-name precedence, and inferred replies to resolved recipients match pending asks by ID only. (PR5-CR2-T21, PR5-CR2-T22)
+
+### Round 13 transport and handover fixes
+
+- Local handovers honor cancellation during recipient lookup, including runtime-alias retries, and an aborted duplicate broker send no longer displaces the original pending delivery. (PR5-CR3-C7, PR5-CR3-C5)
+
+### Files and directories
+
+- Reject non-regular file attachments, including FIFOs, without blocking, and flag pinned files that become non-regular. (PR5-CR-2) A file replaced by a socket before it can be opened is also refused. (I2H-reviewer-6)
+- Refresh cwd lookups so retargeted symlinks and newly available directories are matched correctly. (PR5-CR-9)
+- Follow symlinks before resolving `..` in cwd-filtered lists and cwd-targeted sends and asks. (PR5-CR-28)
+
+### Broker startup and registration
+
+- On Windows, custom `.cmd` and `.bat` broker commands now fail before spawning with `E_BROKER_EXECUTABLE_REQUIRED`; use an executable instead.
+- Broker startup refuses to replace an occupied endpoint, including one that responds with an incompatible protocol, and leaves its socket and PID file in place.
+- Registering more than 32 intercom extensions returns `E_EXTENSION_LIMIT` without disconnecting the session.
+- The broker rejects nonfinite registration and presence numbers without corrupting peer rosters; `null` still clears presence counters. (PR5-CR-5)
+
 ## [Unreleased]
 
-### Changed
+## [0.19.0] - 2026-11-23
 
+### Highlights
+- Message sessions on other machines over plain SSH, with or without Herdr.
+- pi-intercom now works in the Herdr desktop app, and can open a project in its own space.
+- Send "no reply needed" updates without waking an idle session or costing it a model request.
+- Sessions no longer vanish while a long tool runs, and the broker starts reliably after a reboot.
+- Replies that arrive late are delivered instead of lost, and messages a busy session can't take are reported as not delivered.
+
+### Added
+- Sending to `name@machine` no longer requires Herdr. pi-intercom connects to that machine over SSH (`~/.ssh/config` aliases work), finds the session there, and delivers the message. This also reaches Pi sessions running outside Herdr on a machine you saved in Herdr. SSH must connect without a password or host-key prompt. Thanks to [@mblarsen](https://github.com/mblarsen) for issue #194.
+- pi-intercom works in the Herdr desktop app. Opening a project pane and handing over to a project folder start Pi in a new terminal beside yours and focus it, and `list` shows the space, tab and pane of each session. The Herdr terminal app works as before, and finding sessions on other machines still uses its saved machines. This fixes project panes in the desktop app, which failed with `Unknown option: --version`. Pi now starts with your PATH, so a Pi installed with mise or nvm is found. Thanks to [@llehouerou](https://github.com/llehouerou) for #204 and [@myohei](https://github.com/myohei) for issue #217.
+- In the Herdr desktop app, `herdr.projectPlacement: "space"` in `config.json` opens a project in its own space instead of a pane beside you: a new tab in a space already in that folder, or a new space named after it. The default stays `"pane"`. Thanks to [@llehouerou](https://github.com/llehouerou) for #205.
+- Messages can be marked as information only. With `noWake: true` on `send` (or `pi-intercom send --no-wake`), an idle session gets the message without starting a turn and reads it the next time it runs, so a "no reply needed" update no longer costs the receiver a model request. Asks and replies always wake the receiver. Thanks to [@erikdarlingdata](https://github.com/erikdarlingdata) for issue #195.
+- `toolExposure: "deferred"` in `config.json` keeps the `intercom` tool out of the model's tool list, which saves about 4.2 KB on every request. Codemode scripts still call it as `tools.intercom({...})`, and reply hints and errors name that call. Incoming messages, `/intercom` and `/handover` work as before, and the default stays `"direct"`. Thanks to [@jalaxy33](https://github.com/jalaxy33) for #224.
+- `list` can show only the sessions in one Herdr workspace or tab: pass `workspaceId` or `tabId` with an ID from the list output. Thanks to [@odfalik](https://github.com/odfalik) for #212.
+- A file attachment sent with an absolute path is checked when it arrives on the same machine. If the file changed or was deleted in between, its header says `(changed on disk since it was sent)` or `(no longer on disk)`. Thanks to [@tryingET](https://github.com/tryingET) for #218.
+- Extensions can leave a channel namespace with `unregister()`. This frees one of the session's 32 extension slots, and if the session owned the namespace, ownership passes to the next eligible member. Thanks to [@wayne930242](https://github.com/wayne930242) for #184.
+
+### Changed
+- The bundled `pi-intercom` skill is a quarter of its old size and no longer says intercom is same-machine only, which made agents refuse to message sessions on other machines. It now covers sending and handing over to `name@machine`, asking a waiting subagent a follow-up question inside your reply, and steering a subagent after a progress update.
+- Intercom errors now say what to do next: a failed `reply` points to `pending` or `send`, an `ask` to another machine says to use `send`, an `ask` to a subagent that is waiting on you says to answer with `reply`, and a message to a folder with no session asks the agent to open a new Pi pane only when you want one.
+- Tool rows, confirmations and results show the recipient's session name when you address it by ID or ID prefix. Thanks to [@igt-sferk](https://github.com/igt-sferk) for #210.
+- Long sessions with many intercom messages redraw faster, because messages no longer redo their layout on every redraw. Thanks to [@chpock](https://github.com/chpock) for #203.
+- The README now explains ask timeouts (10 minutes for the Pi tool, 120 seconds for the CLI, and the broker's own `PI_INTERCOM_ASK_TIMEOUT_MS` limit) and the mailbox for disconnected sessions: who gets queued mail, when it expires, and what a broker restart loses. Thanks to [@mimadiule](https://github.com/mimadiule) for issues #188 and #189.
+
+### Fixed
+- Sessions on the same machine no longer disappear from intercom after 90 seconds while a long tool runs. A session now stays registered as long as its connection is open. Thanks to [@odfalik](https://github.com/odfalik) for #211 and #213.
+- After a reboot, the broker could refuse to start, sometimes for hours, because its old pid file now pointed at another program. It now counts that process as a running broker only if it also answers on the broker's socket, and a running broker is still never replaced. Thanks to [@mimadiule](https://github.com/mimadiule) for issue #186 and [@wayne930242](https://github.com/wayne930242) for #198.
+- A second broker could delete a running broker's socket when it couldn't see that broker's process, for example from inside a container sharing the intercom folder. It now refuses to start while another broker holds the socket. Thanks to [@rubaiz-fd](https://github.com/rubaiz-fd) for #216.
+- A reply sent after its ask had timed out, been cancelled, or already been answered was rejected and its content lost. It now reaches the asker as a regular message marked as a late reply. If the asker has disconnected or the broker restarted, the reply fails and the agent is told to use `send` instead. Thanks to [@mimadiule](https://github.com/mimadiule) for issue #187.
+- A `send` or `reply` to a busy non-interactive session (such as `pi --print`) was reported as delivered, although the session dropped it, and a plain `send` also drew a canned "cannot respond" reply that could start reply loops between agents. The sender is now told the message was not delivered, and only an `ask` gets the canned reply. Thanks to [@skeaney1](https://github.com/skeaney1) for #208 and [@teal-bauer](https://github.com/teal-bauer) for #206.
+- A message sent to the exact ID of a disconnected session could reach a different, connected session with a similar name or ID. It now waits in the mailbox for the right session, and an ask fails because that session is disconnected. Thanks to [@olccamy](https://github.com/olccamy) for #202.
+- A cross-machine send from a shell could name the wrong session as its sender when several local sessions shared that name. It now keeps the name without guessing the session. Thanks to [@olccamy](https://github.com/olccamy) for #202.
+- A cross-machine send no longer crashes Pi when the SSH connection closes before the message has been fully written, and a partial write is no longer reported as success. Thanks to [@Oscar-Williams](https://github.com/Oscar-Williams) for #185.
+- The message compose box lets you move the cursor and edit mid-message, and scrolls so long messages stay visible. Thanks to [@nimanzik](https://github.com/nimanzik) for #207.
+- A missing field in `send` or `ask` now names the field that is missing and lists the ones that arrived. Thanks to [@drye](https://github.com/drye) for #215.
+- Session events that arrive after a session is replaced no longer throw a "ctx is stale" error. Thanks to [@Alfabete-spec](https://github.com/Alfabete-spec) for #214 and [@lemonkiller](https://github.com/lemonkiller) for reporting #209.
+
+## [0.18.1] - 2026-10-22
+
+### Changed
+- On Pi 1.2.0 or newer, a message that wakes an idle session no longer adds an extra "New intercom message above." line to the transcript. Older Pi versions still show that line, because they need it so other extensions can add to the prompt. Thanks to [@odfalik](https://github.com/odfalik) for #182.
+
+## [0.18.0] - 2026-10-20
+
+### Highlights
+- In fullscreen mode, click a message to expand or collapse just that one.
+- Sending to a session that isn't connected now says the message is waiting for it, instead of `Message sent`.
+- Queued messages are no longer lost a few seconds after the last session closes.
+- A shortened or slightly wrong session name now reaches the right session, or tells you which name you probably meant.
+- `handover` works when your selected model is a virtual model, such as a router.
+
+### Added
+- In fullscreen mode, clicking an intercom message expands or collapses just that message. Ctrl+O still expands or collapses all of them at once. Thanks to [@summer-tt](https://github.com/summer-tt) for #178.
+
+### Fixed
+- `handover` failed with `Virtual model … must be routed before streaming` when the selected model was a Pi virtual model, such as a router. It now works with virtual models. Thanks to [@colinperel](https://github.com/colinperel) for #176 and #177.
+- A `send`, `reply`, or progress update to a disconnected session said `Message sent`, even though the message was only waiting in the broker's mailbox for that session to come back. The result now says the session is not connected and the message is waiting until it reconnects. A message that arrived after its session was replaced or shut down used to vanish without a trace; the sender now gets an `expired` receipt for it. Thanks to [@Jaggerxtrm](https://github.com/Jaggerxtrm) for #172.
+- A slightly wrong session name failed with `Session not found`, which reads as if the session had died. This happened most often with Herdr subagent names like `subagent-chat-…` that were cut short. A name that isn't an exact match now goes to the one connected session whose name starts with it, and the result says which session that was. A message to the exact name of an offline session still waits in that session's mailbox and never goes to a different session. If several names match, the error lists them; if none do, it suggests the closest name and points to `intercom list`. `status` now shows the session's own name. Thanks to [@cabi](https://github.com/cabi) for #174 and #175.
+- Messages queued for a disconnected session were lost about 5 seconds after the last connected session closed, because the broker shut down when idle and its mailbox lives in memory. The broker now stays running while it holds queued messages, and shuts down once they have been delivered or have expired (after 24 hours). Thanks to [@odfalik](https://github.com/odfalik) for raising this in #173.
+
+## [0.17.1] - 2026-10-14
+
+### Highlights
+- Extension state now saves on Windows. Before, every save failed quietly.
+- A plain `reply` answers the ask you are working on, not an older message that came in without starting a turn.
+- One stuck session can no longer make the broker's memory grow without limit.
+
+### Fixed
+- On Windows, extension state was never saved. Every save failed with `Failed to persist extension state`, because Windows won't flush a file that was opened read-only. The broker now opens the file for writing first. If a save still fails, the message now includes the underlying error. Thanks to [@coylemichael](https://github.com/coylemichael) for issue #166.
+- A plain `intercom({ action: "reply" })` could answer the wrong session. A message that didn't start a turn stayed queued. That covers every message under `inboundTrigger: "never"` and non-replies under `"replies"`. The next turn then replied to that message's sender instead of the ask the turn was about, and the asker waited until its ask timed out. A plain reply now answers the one ask that arrived since the last turn. If several asks arrived at once, it asks you to name the session with `to`. Thanks to [@peterdsharpe](https://github.com/peterdsharpe) for issue #167.
+- The broker kept every message for a session that had stopped reading from its connection, so one stuck session could grow the broker's memory without limit. One report reached 6 GB over a month. The broker now drops a connection once more than 8 MB is waiting for it, and later messages for that session wait in its mailbox, as with any other disconnect. Waiting messages also no longer use far more memory than their size. A session that reconnects to a large backlog still gets all of it. Thanks to [@luwanglin](https://github.com/luwanglin) for issue #168.
+
+## [0.17.0] - 2026-10-10
+
+### Highlights
+- Move a running session into its own intercom pool with `/intercom-pool <name>`, so it only talks to sessions in that pool.
+- A send now reports success only after the other session confirms it got the message. Messages to a session that crashed are no longer reported as delivered.
+- Sessions that crash or stop responding drop off the session list on their own, and messages to them wait until they reconnect.
+- After the broker goes away, sessions keep trying to reconnect until it comes back, instead of staying offline.
+- If you use a shared `stableId` in `config.json`, switch to a separate `PI_INTERCOM_STABLE_ID` per session, then close all Pi sessions once after upgrading.
+
+### Added
+- `/intercom-pool <name>` moves a running session into a separate intercom pool, so it only talks to sessions in that pool. `/intercom-pool default` moves it back. The current pool shows in `status` and in the `/intercom` overlay. Thanks to [@Pl8tinium](https://github.com/Pl8tinium) for issue #156.
+
+### Fixed
+- If a background reconnect to the broker failed, pi-intercom never tried again. The session stayed offline until you next used the `intercom` tool or overlay. It now keeps retrying, waiting 1s, 2s, 5s, 10s, and then 30s between tries, until the broker is reachable (#159).
+- A send could report `socket_delivered` for a message the other session never got, because that session's process had died while its connection still looked open. The broker now waits up to 5 seconds for the receiving Pi session to confirm the message. Without that confirmation, the send reports an unconfirmed outcome you can retry, and an `ask` to an unresponsive session fails right away instead of waiting for the ask timeout. If the session was only slow, its later reply still arrives as an ordinary message. A send that reaches a session while it reloads can also report unconfirmed. The CLI and other non-Pi clients work as before. Thanks to [@catlain](https://github.com/catlain) for issue #157.
+- Two running Pi sessions with the same intercom session ID no longer take the ID from each other every second, with messages going to whichever one registered last. The first running session keeps the ID. The second gets `E_SESSION_HELD`, stops reconnecting, and shows which process and directory hold the ID; `/reload` tries again. If the session holding an ID has exited, a new session can take it right away. **Behavior change:** a machine-wide `stableId` in `config.json` now lets only one session at a time use intercom, so set a separate `PI_INTERCOM_STABLE_ID` for each session instead. This takes effect once the broker restarts, so close all Pi sessions once after upgrading. Thanks to [@Ribelio](https://github.com/Ribelio) for #155.
+- A session whose process died without closing its connection stayed in the session list, and messages kept going to it. The broker now drops a session that has been silent for three heartbeat intervals (90 seconds by default). Messages to it wait and are delivered when it reconnects. Thanks to [@catlain](https://github.com/catlain) for issue #157.
+- When an intercom message and a subagent notice reached an idle session at the same time, both extensions tried to wake it, and the second wake failed with `Agent is already processing a prompt`. pi-intercom and pi-subagents now share one wake per session, so the second message is added to the turn the first one starts. This needs the matching pi-subagents release.
+
+## [0.16.1] - 2026-10-04
+
+### Highlights
+- An intercom message that wakes an idle session now starts a normal turn, with everything your other extensions add to the prompt. Providers such as pi-claude-bridge no longer fail on that turn or get stuck afterwards.
+- You can see when a message woke a session: the transcript shows a short "New intercom message above." line.
+- Press Ctrl+O to read the full text of messages you send, not just the first line or so.
+
+### Fixed
+- A message that arrived while a session was idle started a turn without other extensions' `before_agent_start` additions to the prompt. Providers that check the prompt, such as pi-claude-bridge, failed that turn, and the session could stay broken afterwards. The message is now added to the session first, and the session wakes through a normal prompt, so those additions are included. The transcript shows the wake as a short "New intercom message above." line. Sessions already broken by the old behavior need the manual fix described in issue #152. Thanks to [@BGamboa13](https://github.com/BGamboa13) for issue #152 and [@pmontiel-x](https://github.com/pmontiel-x) for the follow-up diagnosis.
+- Pressing Ctrl+O now shows the full message of an outgoing `intercom` or `contact_supervisor` call. Before, long messages stayed cut off at a short preview even when expanded. Thanks to [@summer-tt](https://github.com/summer-tt) for PR #153.
+
+## [0.16.0] - 2026-09-30
+
+### Highlights
+- Hand your work to another session with `/handover`. Pi writes up what this session learned, decided, and changed, and the other session picks up the next task without starting from scratch.
+- Hand over to Pi sessions on your other computers. The `/handover` picker lists sessions on this machine and, when you ask, on your saved Herdr machines.
+- Press `h` in the Alt+M session list to hand over to the highlighted session.
+- On Windows, the broker no longer starts through a VBScript file that security tools flagged, and opening a Herdr project pane now starts Pi.
+
+### Added
+- `/handover <target> [next task]` and the intercom tool's `handover` action hand your session's context to another session. Pi summarizes what the session learned, decided, and changed, and the receiving session starts on the next task. You can edit the summary before sending it. If you give a project path and no session is running there, a Herdr pane opens one. `name@machine` targets on saved Herdr machines work too.
+- `/handover` with no arguments opens a picker. Choose a session on this machine, start a new session in a project, or load Pi sessions from your other Herdr machines. In the Alt+M session list, press `h` to hand over to the highlighted session.
+
+### Changed
+- On Windows, the broker no longer starts through a `broker-launch.vbs` file, which endpoint security tools flagged as suspicious. It now runs as one hidden Node process, the same way as on other platforms, and a failed start shows the broker's error output. If you set a custom `brokerCommand` on Windows, it must point to an executable, not a `.cmd` shim. Thanks to [@jhonruda25](https://github.com/jhonruda25) for issue #142.
+
+### Fixed
+- You can now send to Pi sessions on another machine even if they were never renamed in Herdr. Address them as `full-session-uuid@machine`. Before, only renamed sessions could be found.
+- Opening a Herdr project pane now starts Pi on Windows. The command was sent in quotes, and PowerShell printed it as text instead of running it. Thanks to [@elliot-chung](https://github.com/elliot-chung) for #143.
+- When another machine can't be reached, the error now shows Herdr's reason instead of raw debug output. If that machine's Herdr server is too old to list sessions, the error says how to update it.
+
+## [0.15.0] - 2026-09-27
+
+### Highlights
+- Send one-way text messages to Pi sessions on saved Herdr machines with `name@machine` addressing.
+- Keep remote brokers local-only while SSH carries messages between machines.
+- See a clear `unverified cross-machine` label on messages received from another machine.
+- Update pi-intercom on Windows without open Pi sessions locking the installed package.
+
+### Added
+- Added one-way text `send` to `name@machine` or `full-session-uuid@machine` over SSH through enabled Herdr saved machines. Remote brokers remain local-only, received messages are clearly marked as unverified, and unsupported operations fail with a clear error. Thanks to [@odfalik](https://github.com/odfalik) for issue #138 and the original prototype.
+
+### Fixed
+- Open Pi sessions no longer prevent package updates on Windows. Thanks to [@XWIlluDelu](https://github.com/XWIlluDelu) for #139.
+
+## [0.14.0] - 2026-09-23
+
+### Highlights
+- Coordinate with other sessions from scripts or over SSH using the new command-line client.
+- Keep messages from interrupting your input with optional human-first delivery.
+- Find sessions more easily with Herdr locations and a shorter session list.
+- Messages arriving during compaction now reach their destination afterward.
+
+### Added
+- Added a command-line client with `list`, `send`, and `ask` commands for scripts and coordination over SSH. Thanks to [@pinion05](https://github.com/pinion05) for #131 and issue #130.
+- Added opt-in `busyDelivery: "human-first"` to hold peer messages while you're typing and deliver them at turn boundaries. The default behavior is unchanged. Thanks to [@SiebertLanhove](https://github.com/SiebertLanhove) for #128.
+- Extensions can use the `intercom:session-identity` event to give a session a fixed ID without changing its readable name. Thanks to [@Q-xuan](https://github.com/Q-xuan) for raising the readable child name problem in nicobailon/pi-subagents#2432.
+- `list` now shows the workspace, tab, and pane for sessions hosted in Herdr. Thanks to [@odfalik](https://github.com/odfalik) for #129.
+
+### Changed
+- `list` and `list-cwd` show a one-line summary in the TUI; expand it to see every session. The model still sees the full list. Thanks to [@SiebertLanhove](https://github.com/SiebertLanhove) for #127.
+
+### Fixed
+- Messages held for delivery now report when they're queued or dropped, including after cancellation, supersession, a reply, or session shutdown.
+- Messages arriving during compaction are delivered afterward instead of being lost. Thanks to [@alexjc](https://github.com/alexjc) for #133.
+
+## [0.13.0] - 2026-09-02
+
+### Highlights
+- You can now give the current session a friendly alias from pi-intercom.
+- Aliases show up right away in the session list, messages, replies, overlays, and incoming-message displays.
+- Windows broker startup is more reliable with non-ASCII profile paths and stricter Windows Script Host setups.
+
+### Added
+- Added `/alias <name>` plus the interactive `/alias` and `/alias menu` forms for naming the current session. Thanks to [@yceachan](https://github.com/yceachan) for issue #122.
+
+### Fixed
+- Fixed hidden Windows broker startup when the user profile path contains non-ASCII characters or Windows Script Host cannot infer the VBScript engine. Thanks to [@maelo1028](https://github.com/maelo1028) for issue #121 and [@Agustin-Prieto](https://github.com/Agustin-Prieto) for issue #123.
+
+## [0.12.1] - 2026-08-29
+
+### Highlights
+- Replies to inbound asks are now harder to send to the wrong local session by mistake.
+- The `intercom` tool now stays in the active tool set, which avoids a late-session prompt-cache reset when intercom first becomes useful.
+- Existing configs that still mention `toolVisibility` keep loading; the old setting is simply ignored.
+
+### Fixed
+- Refuse non-reply `send` calls to a different target during a turn triggered by an inbound ask, preventing CWD hierarchy or roster guesses from misdirecting replies. Thanks to [@yceachan](https://github.com/yceachan) for issue #117.
+
+### Removed
+- Removed `toolVisibility` and the `after-first-use` reveal path. The generic `intercom` schema and prompt snippet now stay stable for provider prompt caches, and existing `toolVisibility` config keys are ignored. Thanks to [@XWIlluDelu](https://github.com/XWIlluDelu) for issue #118.
+
+## [0.12.0] - 2026-08-22
+
+### Highlights
+- Extensions can now ask pi-intercom to send a message through the current session without losing user consent, sender attribution, or delivery feedback.
+- Teams can isolate intercom traffic with `PI_INTERCOM_SCOPE_ID`, so unrelated sessions do not see or receive each other's scoped messages.
+- The generic `intercom` tool can stay hidden until it is first useful, keeping quiet sessions less cluttered.
+
+### Added
+- Added a consent-aware extension outbox API with `intercom:outbox-request` and `intercom:outbox-result` events for notify-only same-process extension sends. Outbox sends honor `confirmSend`, always return a terminal result for valid request IDs, use scoped target resolution, and leave attributed sender-side transcript traces. Thanks to [@elecnix](https://github.com/elecnix) for #110.
+- Added opt-in broker-enforced routing scopes through `PI_INTERCOM_SCOPE_ID`. Scoped sessions only see, route, recover mailbox messages, receive presence events, and use extension-bus owner, publish, and state traffic with sessions in the exact same opaque scope. Unscoped sessions keep existing behavior. Thanks to [@YeungKC](https://github.com/YeungKC) for issue #112.
+- Added opt-in `after-first-use` visibility for the generic `intercom` tool, keeping its model schema and prompt out of unused sessions until an inbound message, overlay send, or bundled skill load reveals it. Broker reception and the child-only `contact_supervisor` tool remain available while it is hidden. Thanks to [@XWIlluDelu](https://github.com/XWIlluDelu) for PR #111.
+
+## [0.11.0] - 2026-08-19
+
+### Highlights
+- Messages can no longer land on a stale peer: if the target session restarted or was replaced, the send fails clearly or retries against the live session instead of silently reaching the wrong endpoint.
+- Retrying a send with the same message ID is now safe. Identical retries never deliver twice, and reusing an ID with different content is rejected.
+- Send results now include structured delivery details (state, error code, whether a retry is safe), so failures are actionable instead of guesswork.
+- The session list now shows each peer's tmux pane ID, making it easier to find and drive the right terminal.
+- Delivered blocking asks leave a local pending-ask record, so you can see what a peer is still waiting on.
+
+### Added
+- Endpoint-bound direct delivery: sends target the exact live session and safely retry once when the target reconnects mid-send, with bounded replay protection for repeated message IDs. Thanks to [@xiangbianpangde](https://github.com/xiangbianpangde) for #106.
+- Local pending-ask records for delivered blocking asks. Thanks to [@bcanvural](https://github.com/bcanvural) for issue #104.
+- tmux pane IDs in the session roster. Thanks to [@odfalik](https://github.com/odfalik) for issue #102 and PR #101.
+
+### Changed
+- Reusing a message ID with different content now fails with a clear error instead of relying on receiver-side duplicate suppression.
+- Clarified that agents should re-list stale intercom session IDs and skip self-targets.
+
+## [0.10.1] - 2026-08-12
+
+### Fixed
+- Resolve the default broker `tsx` launcher from flat plugin-store installs when package resolution fails, and include broker stderr when startup exits early. Thanks to Eduardo Marquez (`DocksDocks`) for issue #97.
+- Preserve attachments when replying through `intercom({ action: "reply" })`. Thanks to Ruoshan Huang (`ruoshan`) for issue #99.
+
+## [0.10.0] - 2026-08-09
+
+### Added
+- Added cwd-scoped `send` and `ask` targeting plus `openProjectPaneIfMissing` for visible cross-codebase peer conversations through Herdr project panes.
+
+### Changed
+- Cleaned intercom tool copy, visible-peer skill guidance, and broker protocol validation structure.
+
+### Fixed
+- Surface malformed intercom config errors with path context instead of silently falling back to defaults.
+- Fail blocking `ask` and supervisor-decision requests immediately when the target is not connected instead of accepting a mailbox delivery that can wait until timeout.
+- Prevent disconnected mailbox routing from delivering a message back to its sender or transferring mail through runtime-only unnamed-session aliases. Thanks to ELA718 for PR #93.
+- Extend unnamed-session fallback aliases with enough session-ID characters to distinguish UUIDv7 sessions started close together.
+
+## [0.9.3] - 2026-08-08
+
+### Fixed
+- Allow replies to target pending asks by a unique sender session-ID prefix. Thanks to Benjamin Jesuiter (`bjesuiter`) for PR #85.
+- Detect half-open broker sockets and reconnect clients. Thanks to Nicolas Marchildon (`elecnix`) for issue #89 and PR #88.
+- Hand busy interactive inbound messages directly to Pi's safe steering queue instead of waiting for aggregate idle, preventing stale coordination from appearing hours after it was received. Thanks to Xiangzhe (`xz-dev`) for issue #86 and PR #87.
+- Treat a public send to the sole pending asker as its reply. Thanks to Grant Hutchins (`nertzy`) for PR #90.
+- Display session-ID prefixes that distinguish listed sessions. Thanks to Chris Goddard (`chrisgoddard`) for issue #83.
+
+## [0.9.2] - 2026-08-03
+
+### Fixed
+- Avoid relaunching standalone Pi executables as the Node runtime when starting the default broker process. Thanks to ZacharyQin for PR #82 and to jeffutter and awaae001 for confirming the impact.
+
+## [0.9.1] - 2026-07-30
+
+### Fixed
+- Scoped name-based queued-mail redelivery to sessions that also match the target's directory. A disconnected session's queued messages, including replies addressed to its exact session ID, could previously be delivered to an unrelated same-named session in a different project folder. Directories compare through the same normalization used by `list-cwd`, so a relaunch reporting the same directory via a trailing slash or symlink still receives its mail.
+
+### Changed
+- Rewrote the broker frame reader as a bounded state machine and made frame writes a single allocation, removing quadratic `Buffer.concat` accumulation on fragmented socket reads (up to ~28x faster on heavily fragmented frames).
+- Cached the collapsed preview and width-keyed wrapped body lines in the inline message renderer, cutting repeated rerender cost of long messages by ~2-3x while keeping live theme changes applied per render.
+
+## [0.9.0] - 2026-07-29
+
+### Added
+- Added a bounded in-memory broker mailbox so replies to recently disconnected named CLI senders are queued and delivered when a process reconnects with the same name. Thanks to Luke (`valkyriweb`) for issue #63.
+- Added protocol-visible delivery metadata, receiver lifecycle receipts, receiver-side inbound message dedupe, explicit cancel/supersede controls, and clearer ask-timeout receipts for ordered delivery diagnostics. Thanks to Donnie Thomas (`donnielrt`) for issue #65.
+
+## [0.8.0] - 2026-07-29
+
+### Added
+- Added opt-in restart-stable intercom session IDs via `PI_INTERCOM_STABLE_ID` or `stableId` in `config.json`. Thanks to iRonin for issue #39.
+- Added `/intercom-id` to insert a stable handoff snippet for the current session into the editor. Thanks to dataforxyz for PR #60.
+- Added `intercom({ action: "list-cwd" })` to list peers scoped to the same working directory. Thanks to iRonin for PR #58.
+- Added live context-window usage to session presence and list output. Thanks to iRonin for PR #59.
+- Added a silent namespaced extension bus for non-conversational extension coordination. Thanks to Kieran Bond for PR #69.
+
+## [0.7.0] - 2026-07-29
+
+### Changed
+- Documented `PI_INTERCOM_ASK_TIMEOUT_MS` for configurable ask/supervisor timeouts. Thanks to wiansapu for issue #14.
+- Clarified session addressing copy so the short IDs shown by `list` are documented as usable prefixes. Thanks to Grant Hutchins for PR #66.
 - Updated Pi runtime peer metadata and tool schemas for the `@earendil-works` package scope and Pi-bundled `typebox`/`pi-ai` packages.
 - Centralized pi-intercom runtime and config paths under `PI_CODING_AGENT_DIR` when set, defaulting to `~/.pi/agent`.
 - Hardened default broker auto-spawn to launch the resolved bundled `tsx` CLI through the current Node executable instead of resolving `npx` through `PATH`; custom `brokerCommand`/`brokerArgs` remain available as advanced trusted config.
 - Added an `inboundTrigger` policy (`always`, `replies`, or `never`) so users can reduce inbound auto-trigger risk while preserving existing behavior by default.
 - Made inline intercom messages collapse and expand with Pi's `Ctrl+O` custom-message toggle while keeping sender, preview, reply, and attachment cues visible. Thanks to RyanKim17920 for PR #32.
+- Improved inline message theme hierarchy with separate semantic styling for borders, headers, body text, and metadata. Thanks to Sreenath for PR #68.
 
 ### Fixed
-
-- Let native `pi-subagents` supervisor metadata own child `contact_supervisor` while keeping broker-backed `intercom` available, and drop late replies to timed-out or cancelled asks.
 - Added broker-owned local trust metadata, clearer stable-ID trust boundaries for duplicate names, per-connection rate limiting, and no-op presence coalescing for local IPC abuse hardening.
 - Added an inbound broker frame size cap to reject oversized local IPC messages before buffering their payloads.
 - Restricted Unix intercom runtime directory, socket, PID, and spawn-lock permissions.
@@ -23,8 +366,9 @@ All notable changes to the `pi-intercom` extension will be documented in this fi
 - Stabilized intercom session addressing across reconnects, idle `/name` changes, replaced Pi sessions, supervisor routing, pending replies, and short-ID targeting.
 - Aligned intercom overlay widths with their rendered modal boxes. Thanks to Cat for PR #43.
 - Marked failed `intercom` and `contact_supervisor` tool results through Pi's `tool_result` error flag path while preserving structured renderer details.
-- Limited the intercom overlay to TUI mode and gated subagent relay event delivery to active sessions.
+- Limited the intercom overlay to TUI mode and unsubscribed subagent relay event handlers during session shutdown.
 - Added an opt-in Windows localhost TCP transport using a dynamic port, broker protocol health checks, and a local endpoint secret instead of a fixed-port default.
+- Stabilized reply/supervisor routing by respecting explicit reply targets, suppressing legacy supervisor tools when native supervisor channels are present, and clearing replied idle-queued asks. Thanks to ThanhNT29Jacky for PR #64.
 
 ## [0.6.0] - 2026-05-03
 

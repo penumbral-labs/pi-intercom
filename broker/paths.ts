@@ -1,5 +1,5 @@
 import { chmodSync, mkdirSync, readFileSync } from "fs";
-import { isAbsolute, join, resolve } from "path";
+import { isAbsolute, join, resolve, win32 } from "path";
 import { homedir } from "os";
 import { createHash } from "crypto";
 
@@ -23,14 +23,6 @@ function sanitizePipeSegment(value: string): string {
     .replace(/[^a-zA-Z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .toLowerCase() || "default";
-}
-
-function normalizedPipeAgentDir(agentDir: string): string {
-  return resolve(agentDir).toLowerCase();
-}
-
-function pipeAgentDirHash(agentDir: string): string {
-  return createHash("sha256").update(normalizedPipeAgentDir(agentDir)).digest("hex").slice(0, 16);
 }
 
 export function getAgentDirPath(
@@ -76,7 +68,9 @@ export function getBrokerSocketPath(
   agentDir: string = getAgentDirPath(),
 ): string {
   if (platform === "win32") {
-    return `\\\\.\\pipe\\pi-intercom-${sanitizePipeSegment(agentDir)}-${pipeAgentDirHash(agentDir)}`;
+    const normalized = win32.resolve(agentDir).toLowerCase();
+    const hash = createHash("sha256").update(normalized).digest("hex").slice(0, 16);
+    return `\\\\.\\pipe\\pi-intercom-${sanitizePipeSegment(normalized).slice(0, 128)}-${hash}`;
   }
 
   return join(getIntercomDirPath(agentDir), "broker.sock");

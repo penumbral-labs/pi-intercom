@@ -3,7 +3,21 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { getAskTimeoutMs, getConfigPath, loadConfig, MAX_ASK_TIMEOUT_MS } from "./config.ts";
+import { getAskTimeoutMs, getConfigPath, loadConfig } from "./config.ts";
+
+test("getAskTimeoutMs accepts Node's maximum timer delay and rejects overflow", () => {
+  const previous = process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
+  const max = 2_147_483_647;
+  try {
+    process.env.PI_INTERCOM_ASK_TIMEOUT_MS = String(max);
+    assert.equal(getAskTimeoutMs(), max);
+    process.env.PI_INTERCOM_ASK_TIMEOUT_MS = String(max + 1);
+    assert.throws(getAskTimeoutMs, /PI_INTERCOM_ASK_TIMEOUT_MS/);
+  } finally {
+    if (previous === undefined) delete process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
+    else process.env.PI_INTERCOM_ASK_TIMEOUT_MS = previous;
+  }
+});
 
 async function withAgentDir<T>(agentDir: string, fn: () => T | Promise<T>): Promise<T> {
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -41,6 +55,39 @@ test("loadConfig defaults inboundTrigger to current auto-trigger behavior", asyn
   try {
     await withAgentDir(root, () => {
       assert.equal(loadConfig().inboundTrigger, "always");
+      assert.equal(loadConfig().busyDelivery, "steer");
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig defaults cross-machine routing", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-config-"));
+  try {
+    await withAgentDir(root, () => {
+      const config = loadConfig().crossMachine;
+      assert.equal(config.remoteCommand, "pi-intercom");
+      assert.equal(config.machineName.length > 0, true);
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig accepts cross-machine overrides", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-config-"));
+  try {
+    mkdirSync(join(root, "intercom"), { recursive: true });
+    writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ crossMachine: {
+      machineName: "laptop",
+      remoteCommand: "/opt/tools/pi-intercom",
+    } }));
+    await withAgentDir(root, () => {
+      assert.deepEqual(loadConfig().crossMachine, {
+        machineName: "laptop",
+        remoteCommand: "/opt/tools/pi-intercom",
+      });
     });
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -51,55 +98,113 @@ test("loadConfig accepts inboundTrigger replies policy", async () => {
   const root = mkdtempSync(join(tmpdir(), "pi-intercom-config-"));
   try {
     mkdirSync(join(root, "intercom"), { recursive: true });
-    writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ inboundTrigger: "replies" }));
+    writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ inboundTrigger: "replies", busyDelivery: "human-first" }));
     await withAgentDir(root, () => {
       assert.equal(loadConfig().inboundTrigger, "replies");
+      assert.equal(loadConfig().busyDelivery, "human-first");
     });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("loadConfig rejects invalid inboundTrigger values by failing closed", async () => {
+test("loadConfig ignores obsolete toolVisibility values", async () => {
   const root = mkdtempSync(join(tmpdir(), "pi-intercom-config-"));
   try {
     mkdirSync(join(root, "intercom"), { recursive: true });
-    writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ inboundTrigger: "prompt" }));
-    const previousError = console.error;
-    console.error = () => undefined;
-    try {
-      await withAgentDir(root, () => {
-        assert.equal(loadConfig().inboundTrigger, "never");
-      });
-    } finally {
-      console.error = previousError;
-    }
+    writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ toolVisibility: "lazy", replyHint: false }));
+    await withAgentDir(root, () => {
+      assert.equal(loadConfig().replyHint, false);
+    });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("getAskTimeoutMs accepts Node's maximum timer delay", () => {
-  const previous = process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
-  process.env.PI_INTERCOM_ASK_TIMEOUT_MS = String(MAX_ASK_TIMEOUT_MS);
+test("loadConfig accepts a restart-stable intercom id", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-config-"));
   try {
-    assert.equal(getAskTimeoutMs(), MAX_ASK_TIMEOUT_MS);
+    mkdirSync(join(root, "intercom"), { recursive: true });
+    writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ stableId: " pinned-worker " }));
+    await withAgentDir(root, () => {
+      assert.equal(loadConfig().stableId, "pinned-worker");
+    });
   } finally {
-    if (previous === undefined) delete process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
-    else process.env.PI_INTERCOM_ASK_TIMEOUT_MS = previous;
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("getAskTimeoutMs rejects values above Node's maximum timer delay", () => {
-  const previous = process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
-  process.env.PI_INTERCOM_ASK_TIMEOUT_MS = String(MAX_ASK_TIMEOUT_MS + 1);
+test("loadConfig rejects invalid inboundTrigger values", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-config-"));
   try {
-    assert.throws(
-      () => getAskTimeoutMs(),
-      new RegExp(`PI_INTERCOM_ASK_TIMEOUT_MS must be a positive integer number of milliseconds no greater than ${MAX_ASK_TIMEOUT_MS}`),
-    );
+    mkdirSync(join(root, "intercom"), { recursive: true });
+    writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ inboundTrigger: "prompt" }));
+
+    await withAgentDir(root, () => {
+      assert.throws(
+        () => loadConfig(),
+        /Failed to load intercom config.*"inboundTrigger" must be "always", "replies", or "never"/,
+      );
+    });
   } finally {
-    if (previous === undefined) delete process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
-    else process.env.PI_INTERCOM_ASK_TIMEOUT_MS = previous;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig rejects empty cross-machine strings", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-config-"));
+  try {
+    mkdirSync(join(root, "intercom"), { recursive: true });
+    writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ crossMachine: { remoteCommand: "  " } }));
+    await withAgentDir(root, () => {
+      assert.throws(() => loadConfig(), /"crossMachine.remoteCommand" must be a non-empty string/);
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig rejects invalid busyDelivery values", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-config-"));
+  try {
+    mkdirSync(join(root, "intercom"), { recursive: true });
+    writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ busyDelivery: "prompt" }));
+    await withAgentDir(root, () => {
+      assert.throws(() => loadConfig(), /"busyDelivery" must be "steer" or "human-first"/);
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig reads herdr.projectPlacement, defaulting to pane", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-config-"));
+  try {
+    mkdirSync(join(root, "intercom"), { recursive: true });
+    await withAgentDir(root, () => {
+      assert.equal(loadConfig().herdr.projectPlacement, "pane");
+      writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ herdr: { projectPlacement: "space" } }));
+      assert.equal(loadConfig().herdr.projectPlacement, "space");
+      writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ herdr: { projectPlacement: "tab" } }));
+      assert.throws(() => loadConfig(), /"herdr.projectPlacement" must be "pane" or "space"/);
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig defaults toolExposure to direct and accepts deferred", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-config-"));
+  try {
+    mkdirSync(join(root, "intercom"), { recursive: true });
+    await withAgentDir(root, () => {
+      assert.equal(loadConfig().toolExposure, "direct");
+      writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ toolExposure: "deferred" }));
+      assert.equal(loadConfig().toolExposure, "deferred");
+      writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ toolExposure: "lazy" }));
+      assert.throws(() => loadConfig(), /"toolExposure" must be "direct" or "deferred"/);
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

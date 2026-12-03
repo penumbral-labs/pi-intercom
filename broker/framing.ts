@@ -1,26 +1,43 @@
 import type { Socket } from "net";
 
 export const MAX_FRAME_BYTES = 1024 * 1024;
+// A peer that stops reading would otherwise have every frame for it queued in memory
+// forever. Eight max-size frames is far more than a reading peer ever falls behind by.
+const MAX_QUEUED_WRITE_BYTES = 8 * MAX_FRAME_BYTES;
 
 export class IntercomFrameTooLargeError extends Error {
-  constructor(readonly length: number, readonly maxFrameBytes: number) {
-    super(`Intercom frame length ${length} exceeds maximum ${maxFrameBytes} bytes`);
+  constructor(payloadLength: number, maxFrameBytes = MAX_FRAME_BYTES) {
+    super(`Intercom frame length ${payloadLength} exceeds maximum ${maxFrameBytes} bytes`);
+    this.name = "IntercomFrameTooLargeError";
   }
 }
 
-/**
- * Write a length-prefixed message to a socket.
- * Format: 4-byte big-endian length + JSON payload
- */
-export function writeMessage(socket: Socket, msg: unknown): void {
+/** Encode a 4-byte big-endian length followed by the JSON payload. */
+export function encodeFrame(msg: unknown): Buffer {
   const json = JSON.stringify(msg);
-  const payload = Buffer.from(json, "utf-8");
-  if (payload.length > MAX_FRAME_BYTES) {
-    throw new IntercomFrameTooLargeError(payload.length, MAX_FRAME_BYTES);
+  const payloadLength = Buffer.byteLength(json, "utf-8");
+  if (payloadLength > MAX_FRAME_BYTES) throw new IntercomFrameTooLargeError(payloadLength);
+  // Unpooled: a small pooled frame left queued for a slow peer would pin the whole
+  // 8 KiB pool slab it was cut from, long after the other slices were sent.
+  const frame = Buffer.allocUnsafeSlow(4 + payloadLength);
+  frame.writeUInt32BE(payloadLength, 0);
+  frame.write(json, 4, payloadLength, "utf-8");
+  return frame;
+}
+
+/** Destroys the socket instead of writing when its peer has stopped reading. */
+export function writeFrame(socket: Socket, frame: Buffer): boolean {
+  if (socket.destroyed || socket.writableEnded) return false;
+  if (socket.writableLength > MAX_QUEUED_WRITE_BYTES) {
+    socket.destroy();
+    return false;
   }
-  const header = Buffer.alloc(4);
-  header.writeUInt32BE(payload.length, 0);
-  socket.write(Buffer.concat([header, payload]));
+  socket.write(frame);
+  return true;
+}
+
+export function writeMessage(socket: Socket, msg: unknown): void {
+  writeFrame(socket, encodeFrame(msg));
 }
 
 /**
@@ -33,21 +50,16 @@ export function createMessageReader(
   onError: (error: Error) => void,
   maxFrameBytes = MAX_FRAME_BYTES,
 ) {
-  const header = Buffer.alloc(4);
-  let headerOffset = 0;
+  const header = Buffer.allocUnsafe(4);
+  let headerBytes = 0;
   let payload: Buffer | null = null;
-  let payloadOffset = 0;
+  let payloadBytes = 0;
+  let payloadLength = 0;
 
-  function resetFrame(): void {
-    headerOffset = 0;
-    payload = null;
-    payloadOffset = 0;
-  }
-
-  function reportMessage(payloadBuffer: Buffer): boolean {
+  function reportMessage(framePayload: Buffer): boolean {
     let msg: unknown;
     try {
-      msg = JSON.parse(payloadBuffer.toString("utf-8"));
+      msg = JSON.parse(framePayload.toString("utf-8"));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       onError(new Error(`Failed to parse intercom message: ${message}`, { cause: error }));
@@ -68,43 +80,59 @@ export function createMessageReader(
     let offset = 0;
 
     while (offset < data.length) {
-      if (headerOffset < 4) {
-        const headerBytes = Math.min(4 - headerOffset, data.length - offset);
-        data.copy(header, headerOffset, offset, offset + headerBytes);
-        headerOffset += headerBytes;
-        offset += headerBytes;
-        if (headerOffset < 4) {
+      if (headerBytes < 4) {
+        const bytes = Math.min(4 - headerBytes, data.length - offset);
+        data.copy(header, headerBytes, offset, offset + bytes);
+        headerBytes += bytes;
+        offset += bytes;
+        if (headerBytes < 4) {
           return;
         }
 
-        const length = header.readUInt32BE(0);
-        if (length > maxFrameBytes) {
-          resetFrame();
-          onError(new Error(`Intercom frame length ${length} exceeds maximum ${maxFrameBytes} bytes`));
+        payloadLength = header.readUInt32BE(0);
+        if (payloadLength > maxFrameBytes) {
+          headerBytes = 0;
+          onError(new IntercomFrameTooLargeError(payloadLength, maxFrameBytes));
           return;
         }
-        payload = Buffer.alloc(length);
-        payloadOffset = 0;
       }
 
-      const activePayload = payload;
-      if (!activePayload) {
-        throw new Error("Intercom frame reader reached payload copy without an active payload");
+      // Fast path: the whole payload is already in this chunk, so parse it
+      // in place without copying into a reassembly buffer.
+      if (payloadBytes === 0 && data.length - offset >= payloadLength) {
+        const framePayload = data.subarray(offset, offset + payloadLength);
+        offset += payloadLength;
+        headerBytes = 0;
+        payload = null;
+        payloadLength = 0;
+        if (!reportMessage(framePayload)) {
+          return;
+        }
+        continue;
       }
 
-      const payloadBytes = Math.min(activePayload.length - payloadOffset, data.length - offset);
-      if (payloadBytes > 0) {
-        data.copy(activePayload, payloadOffset, offset, offset + payloadBytes);
-        payloadOffset += payloadBytes;
-        offset += payloadBytes;
+      // A buffer allocated for a previous frame (e.g. when a chunk ended
+      // exactly on a header boundary) must not be reused for a frame of a
+      // different size, so the reassembly buffer is size-checked, not just
+      // presence-checked.
+      if (payload === null || payload.length !== payloadLength) {
+        payload = Buffer.allocUnsafe(payloadLength);
       }
+      const bytes = Math.min(payloadLength - payloadBytes, data.length - offset);
+      data.copy(payload, payloadBytes, offset, offset + bytes);
+      payloadBytes += bytes;
+      offset += bytes;
 
-      if (payloadOffset < activePayload.length) {
+      if (payloadBytes < payloadLength) {
         return;
       }
 
-      resetFrame();
-      if (!reportMessage(activePayload)) {
+      const framePayload = payload;
+      headerBytes = 0;
+      payload = null;
+      payloadBytes = 0;
+      payloadLength = 0;
+      if (!reportMessage(framePayload)) {
         return;
       }
     }
