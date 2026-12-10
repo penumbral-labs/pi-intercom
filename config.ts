@@ -1,9 +1,12 @@
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
+import { hostname } from "os";
 import { getIntercomDirPath } from "./broker/paths.ts";
+import { defaultMachineName } from "./cross-machine-envelope.ts";
 
-export const DEFAULT_ASK_TIMEOUT_MS = 10 * 60 * 1000;
-export const MAX_ASK_TIMEOUT_MS = 2_147_483_647;
+const DEFAULT_ASK_TIMEOUT_MS = 10 * 60 * 1000;
+const MAX_ASK_TIMEOUT_MS = 2_147_483_647;
+const INTERCOM_SCOPE_ID_ENV = "PI_INTERCOM_SCOPE_ID";
 
 export function getAskTimeoutMs(): number {
   const raw = process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
@@ -18,7 +21,36 @@ export function getAskTimeoutMs(): number {
   return value;
 }
 
+export function getIntercomScopeId(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const scopeId = env[INTERCOM_SCOPE_ID_ENV]?.trim();
+  return scopeId ? scopeId : undefined;
+}
+
+/** Sets this process's broker routing scope. Children launched afterwards inherit it. */
+export function setIntercomScopeId(scopeId: string | undefined): void {
+  if (scopeId) process.env[INTERCOM_SCOPE_ID_ENV] = scopeId;
+  else delete process.env[INTERCOM_SCOPE_ID_ENV];
+}
+
 export type InboundTriggerPolicy = "always" | "replies" | "never";
+export type BusyDeliveryPolicy = "steer" | "human-first";
+
+export interface CrossMachineConfig {
+  /** Name peers use for this host in their Herdr saved-machine lists. */
+  machineName: string;
+  /** Command invoked through SSH on remote machines. */
+  remoteCommand: string;
+}
+
+export type ProjectPlacement = "pane" | "space";
+
+/** How the intercom tool reaches the model: declared, or deferred for codemode scripts. */
+export type ToolExposure = "direct" | "deferred";
+
+export interface HerdrConfig {
+  /** Herdr app: where a project pane opens for a folder outside the caller's space. */
+  projectPlacement: ProjectPlacement;
+}
 
 export interface IntercomConfig {
   /** Broker command used to spawn the broker process (e.g. "npx" or "bun") */
@@ -33,14 +65,31 @@ export interface IntercomConfig {
   /** Controls whether inbound broker messages may automatically trigger a model turn */
   inboundTrigger: InboundTriggerPolicy;
 
+  /** Delivery priority for peers arriving during interactive agent runs */
+  busyDelivery: BusyDeliveryPolicy;
+
   /** Optional custom status suffix shown after automatic lifecycle status */
   status?: string;
+
+  /** Optional stable intercom session ID for restart-stable addressing */
+  stableId?: string;
   
   /** Enable/disable intercom (default: true) */
   enabled: boolean;
   
   /** Show reply hint in incoming messages (default: true) */
   replyHint: boolean;
+
+  /**
+   * Register the intercom tool without declaring it, so it costs no prompt space and is
+   * called from codemode scripts instead (default: direct).
+   */
+  toolExposure: ToolExposure;
+
+  /** Cross-machine discovery and SSH relay settings. */
+  crossMachine: CrossMachineConfig;
+
+  herdr: HerdrConfig;
 }
 
 export function getConfigPath(intercomDir: string = getIntercomDirPath()): string {
@@ -52,14 +101,21 @@ const defaults: IntercomConfig = {
   brokerArgs: ["--no-install", "tsx"],
   confirmSend: false,
   inboundTrigger: "always",
+  busyDelivery: "steer",
   enabled: true,
   replyHint: true,
+  toolExposure: "direct",
+  crossMachine: {
+    machineName: defaultMachineName(hostname()),
+    remoteCommand: "pi-intercom",
+  },
+  herdr: { projectPlacement: "pane" },
 };
 
 export function loadConfig(): IntercomConfig {
   const configPath = getConfigPath();
   if (!existsSync(configPath)) {
-    return { ...defaults };
+    return { ...defaults, crossMachine: { ...defaults.crossMachine }, herdr: { ...defaults.herdr } };
   }
   
   try {
@@ -70,7 +126,11 @@ export function loadConfig(): IntercomConfig {
     }
 
     const parsedConfig = parsed as Record<string, unknown>;
-    const config: IntercomConfig = { ...defaults };
+    const config: IntercomConfig = {
+      ...defaults,
+      crossMachine: { ...defaults.crossMachine },
+      herdr: { ...defaults.herdr },
+    };
 
     if (Object.hasOwn(parsedConfig, "brokerCommand")) {
       if (typeof parsedConfig.brokerCommand !== "string") {
@@ -122,11 +182,25 @@ export function loadConfig(): IntercomConfig {
       config.inboundTrigger = parsedConfig.inboundTrigger;
     }
 
+    if (Object.hasOwn(parsedConfig, "busyDelivery")) {
+      if (parsedConfig.busyDelivery !== "steer" && parsedConfig.busyDelivery !== "human-first") {
+        throw new Error(`"busyDelivery" must be "steer" or "human-first"`);
+      }
+      config.busyDelivery = parsedConfig.busyDelivery;
+    }
+
     if (Object.hasOwn(parsedConfig, "replyHint")) {
       if (typeof parsedConfig.replyHint !== "boolean") {
         throw new Error(`"replyHint" must be a boolean`);
       }
       config.replyHint = parsedConfig.replyHint;
+    }
+
+    if (Object.hasOwn(parsedConfig, "toolExposure")) {
+      if (parsedConfig.toolExposure !== "direct" && parsedConfig.toolExposure !== "deferred") {
+        throw new Error(`"toolExposure" must be "direct" or "deferred"`);
+      }
+      config.toolExposure = parsedConfig.toolExposure;
     }
 
     if (Object.hasOwn(parsedConfig, "status")) {
@@ -136,9 +210,54 @@ export function loadConfig(): IntercomConfig {
       config.status = parsedConfig.status;
     }
 
+    if (Object.hasOwn(parsedConfig, "stableId")) {
+      if (typeof parsedConfig.stableId !== "string") {
+        throw new Error(`"stableId" must be a string`);
+      }
+      const stableId = parsedConfig.stableId.trim();
+      if (!stableId) {
+        throw new Error(`"stableId" must not be empty`);
+      }
+      config.stableId = stableId;
+    }
+
+    if (Object.hasOwn(parsedConfig, "crossMachine")) {
+      const value = parsedConfig.crossMachine;
+      if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        throw new Error(`"crossMachine" must be an object`);
+      }
+      const crossMachine = value as Record<string, unknown>;
+      if (Object.hasOwn(crossMachine, "machineName")) {
+        if (typeof crossMachine.machineName !== "string" || !crossMachine.machineName.trim()) {
+          throw new Error(`"crossMachine.machineName" must be a non-empty string`);
+        }
+        config.crossMachine.machineName = crossMachine.machineName.trim();
+      }
+      if (Object.hasOwn(crossMachine, "remoteCommand")) {
+        if (typeof crossMachine.remoteCommand !== "string" || !crossMachine.remoteCommand.trim()) {
+          throw new Error(`"crossMachine.remoteCommand" must be a non-empty string`);
+        }
+        config.crossMachine.remoteCommand = crossMachine.remoteCommand.trim();
+      }
+    }
+
+    if (Object.hasOwn(parsedConfig, "herdr")) {
+      const value = parsedConfig.herdr;
+      if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        throw new Error(`"herdr" must be an object`);
+      }
+      const herdr = value as Record<string, unknown>;
+      if (Object.hasOwn(herdr, "projectPlacement")) {
+        if (herdr.projectPlacement !== "pane" && herdr.projectPlacement !== "space") {
+          throw new Error(`"herdr.projectPlacement" must be "pane" or "space"`);
+        }
+        config.herdr.projectPlacement = herdr.projectPlacement;
+      }
+    }
+
     return config;
   } catch (error) {
-    console.error(`Failed to load intercom config at ${configPath}:`, error);
-    return { ...defaults, inboundTrigger: "never" };
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to load intercom config at ${configPath}: ${message}`, { cause: error });
   }
 }

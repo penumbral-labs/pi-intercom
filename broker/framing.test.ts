@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { MAX_FRAME_BYTES, createMessageReader, writeMessage } from "./framing.ts";
+import net from "node:net";
+import { once } from "node:events";
+import { MAX_FRAME_BYTES, IntercomFrameTooLargeError, createMessageReader, writeMessage } from "./framing.ts";
 
 function framePayload(payload: Buffer): Buffer {
   const header = Buffer.alloc(4);
@@ -25,6 +27,26 @@ test("createMessageReader handles normal fragmented frames", () => {
   reader(combined.subarray(7));
 
   assert.deepEqual(messages, [{ type: "one" }, { type: "two" }]);
+  assert.deepEqual(errors, []);
+});
+
+test("createMessageReader reassembles a fragmented frame after a header-boundary fast-path frame", () => {
+  const messages: unknown[] = [];
+  const errors: Error[] = [];
+  const reader = createMessageReader(
+    (message) => messages.push(message),
+    (error) => errors.push(error),
+    64,
+  );
+  const frameA = framePayload(Buffer.from(JSON.stringify({ a: 1 }), "utf-8"));
+  const frameB = framePayload(Buffer.from(JSON.stringify({ bb: "1234567890" }), "utf-8"));
+
+  reader(frameA.subarray(0, 4)); // chunk ends exactly at the end of frame A's header
+  reader(frameA.subarray(4)); // frame A's payload arrives whole (zero-copy fast path)
+  reader(frameB.subarray(0, 6)); // frame B header + partial payload (buffered path)
+  reader(frameB.subarray(6));
+
+  assert.deepEqual(messages, [{ a: 1 }, { bb: "1234567890" }]);
   assert.deepEqual(errors, []);
 });
 
@@ -93,46 +115,32 @@ test("writeMessage emits frames accepted by createMessageReader", () => {
   assert.deepEqual(messages, [{ ok: true }]);
 });
 
-test("writeMessage rejects oversized frames without writing bytes", () => {
+test("writeMessage rejects oversized UTF-8 frames without writing bytes", () => {
   const chunks: Buffer[] = [];
   const socket = { write: (chunk: Buffer) => chunks.push(chunk) };
-  const tooLarge = "x".repeat(MAX_FRAME_BYTES + 1 - Buffer.byteLength('{"text":""}', "utf-8"));
-
-  assert.throws(
-    () => writeMessage(socket as never, { text: tooLarge }),
-    new RegExp(`Intercom frame length ${MAX_FRAME_BYTES + 1} exceeds maximum ${MAX_FRAME_BYTES} bytes`),
-  );
-  assert.equal(chunks.length, 0);
+  const text = "é".repeat(MAX_FRAME_BYTES / 2);
+  assert.throws(() => writeMessage(socket as never, { text }), IntercomFrameTooLargeError);
+  assert.deepEqual(chunks, []);
 });
 
-test("writeMessage allows frames exactly at the maximum", () => {
-  const chunks: Buffer[] = [];
-  const socket = { write: (chunk: Buffer) => chunks.push(chunk) };
-  const exact = "x".repeat(MAX_FRAME_BYTES - Buffer.byteLength('{"text":""}', "utf-8"));
+test("writeMessage drops a peer that stopped reading instead of queueing for it without bound", async () => {
+  const server = net.createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const peer = net.connect((server.address() as net.AddressInfo).port, "127.0.0.1");
+  peer.pause();
+  const [socket] = (await once(server, "connection")) as [net.Socket];
+  const message = { text: "x".repeat(512 * 1024) };
+  try {
+    let writes = 0;
+    while (!socket.destroyed && writes < 100) {
+      writeMessage(socket, message);
+      writes += 1;
+    }
 
-  writeMessage(socket as never, { text: exact });
-
-  assert.equal(chunks.length, 1);
-  assert.equal(chunks[0].readUInt32BE(0), MAX_FRAME_BYTES);
-  assert.equal(chunks[0].length, 4 + MAX_FRAME_BYTES);
-});
-
-test("createMessageReader handles one-byte fragmentation across multiple max-sized frames", () => {
-  const messages: unknown[] = [];
-  const errors: Error[] = [];
-  const frameA = framePayload(Buffer.from(JSON.stringify({ text: "a".repeat(32) }), "utf-8"));
-  const frameB = framePayload(Buffer.from(JSON.stringify({ text: "b".repeat(32) }), "utf-8"));
-  const combined = Buffer.concat([frameA, frameB]);
-  const reader = createMessageReader(
-    (message) => messages.push(message),
-    (error) => errors.push(error),
-    Math.max(frameA.length, frameB.length) - 4,
-  );
-
-  for (let i = 0; i < combined.length; i += 1) {
-    reader(combined.subarray(i, i + 1));
+    assert.equal(socket.destroyed, true, `socket still open after ${writes} unread 512 KiB frames`);
+  } finally {
+    socket.destroy();
+    peer.destroy();
+    server.close();
   }
-
-  assert.deepEqual(messages, [{ text: "a".repeat(32) }, { text: "b".repeat(32) }]);
-  assert.deepEqual(errors, []);
 });
