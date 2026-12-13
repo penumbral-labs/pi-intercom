@@ -4,7 +4,10 @@
 
 # Pi Intercom
 
-This repository is a hard fork of [`nicobailon/pi-intercom`](https://github.com/nicobailon/pi-intercom) at v0.19.0, with no further upstream syncs. It becomes memodyne's message bus in north-star milestone 4.
+This fork's code moved into Memodyne, which is private. The fork is archived and will receive no further changes.
+For Pi Intercom itself, use the upstream [`nicobailon/pi-intercom`](https://github.com/nicobailon/pi-intercom).
+
+This repository is a hard fork of [`nicobailon/pi-intercom`](https://github.com/nicobailon/pi-intercom) at v0.19.0, with no further upstream syncs.
 
 Direct 1:1 messaging between pi sessions on the same machine. Send context, findings, or requests from one session to another — whether you're driving the conversation or letting agents coordinate.
 
